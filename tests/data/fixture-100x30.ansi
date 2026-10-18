@@ -1,0 +1,30 @@
+[0;7m FileOps  —  project: harbor                                                                    ⣾   [0m
+[0m                                                                                                    [0m
+[0m ┌─ Sources ──────────────────┐  ┌─ Details ──────────────────────────────────────────────────────┐ [0m
+[0m │                            │  │                                                                │ [0m
+[0m │  access.log                │  │  Name:   northwind                                             │ [0m
+[0m │  error.log                 │  │  Owner:  mara                                                  │ [0m
+[0m │ [0;7m northwind                [0m │  │  Format: export rows as CSV                                    │ [0m
+[0m │  metrics                   │  │                                                                │ [0m
+[0m │  billing.csv               │  │  Progress  [[0;32m#############[0m............] 52%                     │ [0m
+[0m │[0;33m❯[0m audit.jsonl               │  │                  ╔═ Confirm ══════════════════════╗            │ [0m
+[0m │  cache.db                  │  │  [x] Overwrite ex║                                ║            │ [0m
+[0m │  notes.md                  │  │  [ ] Compress out║  Overwrite 3 files?            ║            │ [0m
+[0m │                            │  │                  ║                                ║            │ [0m
+[0m │                            │  ├──────────────────║       [0;30;42m Yes [0m       [0;37;41m No [0m         ║────────────┤ [0m
+[0m │                            │  │                  ║                                ║            │ [0m
+[0m │                            │  │  Recent:         ╚════════════════════════════════╝            │ [0m
+[0m │                            │  │    2026-10-09  export ok                                       │ [0m
+[0m │                            │  │    2026-10-08  export failed                                   │ [0m
+[0m │                            │  │                                                                │ [0m
+[0m │                            │  │                                                                │ [0m
+[0m └────────────────────────────┘  └────────────────────────────────────────────────────────────────┘ [0m
+[0m                                                                                                    [0m
+[0m  [0;30;42m OK [0m   [0;37;41m Cancel [0m   [Apply]                                                                         [0m
+[0m                                                                                                    [0m
+[0m                                                                                                    [0m
+[0m                                                                                                    [0m
+[0m                                                                                                    [0m
+[0m                                                                                                    [0m
+[0m                                                                                                    [0m
+[0;30;46m F1 Help  F2 Save  q Quit[0;46m                                                                          [0m [0m

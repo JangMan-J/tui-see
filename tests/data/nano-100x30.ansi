@@ -1,0 +1,30 @@
+[0;7m  GNU nano 9.2                        .scratch/overlay/fixture.py                                   [0m
+[0m#!/usr/bin/env python3                                                                              [0m
+[0m"""Throwaway curses screen: panels, nested modal, highlights, buttons, status bar, glyphs. q quits.[0;7m>[0m
+[0mimport curses                                                                                       [0m
+[0mimport locale                                                                                       [0m
+[0m                                                                                                    [0m
+[0mlocale.setlocale(locale.LC_ALL, "")                                                                 [0m
+[0m                                                                                                    [0m
+[0m                                                                                                    [0m
+[0mdef put(win, y, x, s, attr=0):                                                                      [0m
+[0m    try:                                                                                            [0m
+[0m        win.addstr(y, x, s, attr)                                                                   [0m
+[0m    except curses.error:  # writing the window's last cell advances past the edge                   [0m
+[0m        pass                                                                                        [0m
+[0m                                                                                                    [0m
+[0m                                                                                                    [0m
+[0mdef main(s):                                                                                        [0m
+[0m    curses.curs_set(0)                                                                              [0m
+[0m    curses.start_color()                                                                            [0m
+[0m    curses.use_default_colors()                                                                     [0m
+[0m    curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_GREEN)                                     [0m
+[0m    curses.init_pair(2, curses.COLOR_WHITE, curses.COLOR_RED)                                       [0m
+[0m    curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_CYAN)                                      [0m
+[0m    curses.init_pair(4, curses.COLOR_YELLOW, -1)                                                    [0m
+[0m    curses.init_pair(5, curses.COLOR_GREEN, -1)                                                     [0m
+[0m    H, W = s.getmaxyx()                                                                             [0m
+[0m    s.erase()                                                                                       [0m
+[0m                                         [0;7m[ Read 80 lines ][0m                                          [0m
+[0;7m^G[0m Help       [0;7m^O[0m Write Out  [0;7m^F[0m Where Is   [0;7m^K[0m Cut        [0;7m^T[0m Execute    [0;7m^C[0m Location   [0;7mM-U[0m Undo        [0m
+[0;7m^X[0m Exit       [0;7m^R[0m Read File  [0;7m^\[0m Replace    [0;7m^U[0m Paste      [0;7m^J[0m Justify    [0;7m^/[0m Go To Line [0;7mM-E[0m Redo        [0m

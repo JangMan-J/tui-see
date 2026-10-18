@@ -1,0 +1,254 @@
+//! Rasterize cells with a monospace font, and draw the overlay: lettered zones, rulers, numbered objects.
+
+use std::path::PathBuf;
+use std::process::Command;
+
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use image::{Rgb as Px, RgbImage};
+
+use crate::boxchars;
+use crate::screen::{Rgb, Screen, DEFAULT_BG};
+use crate::shapes::{Kind, Obj, Zones};
+
+pub struct Fonts {
+    faces: Vec<FontVec>,
+    pub cw: usize,
+    pub ch: usize,
+    px: f32,
+    ascent: f32,
+}
+
+fn fc_match(pattern: &str) -> Option<PathBuf> {
+    let out = Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+    let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    path.is_file().then_some(path)
+}
+
+impl Fonts {
+    /// `TUISEE_FONT` names the primary font file; otherwise fontconfig's `monospace`. A few common fonts
+    /// back it up for missing glyphs.
+    pub fn load(px: f32) -> Result<Fonts, String> {
+        let primary = match std::env::var_os("TUISEE_FONT") {
+            Some(p) => PathBuf::from(p),
+            None => fc_match("monospace").ok_or("no monospace font: install fontconfig and a monospace font, or set TUISEE_FONT to a .ttf file")?,
+        };
+        let mut paths = vec![primary];
+        for fallback in ["DejaVu Sans Mono", "Noto Sans Mono", "Noto Sans Symbols 2", "Noto Sans CJK SC"] {
+            if let Some(p) = fc_match(fallback) {
+                if !paths.contains(&p) {
+                    paths.push(p);
+                }
+            }
+        }
+        let mut faces = Vec::new();
+        for (n, p) in paths.iter().enumerate() {
+            let face = std::fs::read(p).ok().and_then(|data| FontVec::try_from_vec_and_index(data, 0).ok());
+            match face {
+                Some(f) => faces.push(f),
+                None if n == 0 => return Err(format!("cannot load font {}", p.display())),
+                None => {}
+            }
+        }
+        let scaled = faces[0].as_scaled(PxScale::from(px));
+        let cw = scaled.h_advance(faces[0].glyph_id('M')).round().max(1.0) as usize;
+        let ch = (scaled.ascent() - scaled.descent()).round().max(1.0) as usize;
+        let ascent = scaled.ascent();
+        Ok(Fonts { faces, cw, ch, px, ascent })
+    }
+
+    fn face_for(&self, c: char) -> Option<&FontVec> {
+        self.faces.iter().find(|f| f.glyph_id(c).0 != 0)
+    }
+
+    /// Draw `c` with its top-left at (x, y), at `px` size; returns whether a glyph existed.
+    fn glyph(&self, img: &mut RgbImage, c: char, x: f32, y: f32, px: f32, color: Rgb) -> bool {
+        let Some(face) = self.face_for(c) else { return false };
+        let ascent = self.ascent * px / self.px;
+        let g = face.glyph_id(c).with_scale_and_position(PxScale::from(px), ab_glyph::point(x, y + ascent));
+        if let Some(o) = face.outline_glyph(g) {
+            let b = o.px_bounds();
+            o.draw(|gx, gy, cov| {
+                let (px_x, px_y) = (b.min.x as i32 + gx as i32, b.min.y as i32 + gy as i32);
+                blend(img, px_x, px_y, color, cov);
+            });
+        }
+        true
+    }
+
+    /// Draw a string; returns its advance width.
+    pub fn text(&self, img: &mut RgbImage, s: &str, x: f32, y: f32, px: f32, color: Rgb) -> f32 {
+        let mut pen = x;
+        for c in s.chars() {
+            self.glyph(img, c, pen, y, px, color);
+            pen += self.advance(c, px);
+        }
+        pen - x
+    }
+
+    pub fn advance(&self, c: char, px: f32) -> f32 {
+        self.face_for(c).map(|f| f.as_scaled(PxScale::from(px)).h_advance(f.glyph_id(c))).unwrap_or(px * 0.6)
+    }
+}
+
+fn blend(img: &mut RgbImage, x: i32, y: i32, c: Rgb, a: f32) {
+    if x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 || a <= 0.0 {
+        return;
+    }
+    let p = img.get_pixel_mut(x as u32, y as u32);
+    let a = a.min(1.0);
+    let m = |b: u8, f: u8| (b as f32 + (f as f32 - b as f32) * a).round() as u8;
+    *p = Px([m(p[0], c.0), m(p[1], c.1), m(p[2], c.2)]);
+}
+
+fn fill_rect(img: &mut RgbImage, x: i32, y: i32, w: i32, h: i32, c: Rgb, a: f32) {
+    for yy in y.max(0)..(y + h).min(img.height() as i32) {
+        for xx in x.max(0)..(x + w).min(img.width() as i32) {
+            blend(img, xx, yy, c, a);
+        }
+    }
+}
+
+fn stroke_rect(img: &mut RgbImage, x: i32, y: i32, w: i32, h: i32, t: i32, c: Rgb) {
+    fill_rect(img, x, y, w, t, c, 1.0);
+    fill_rect(img, x, y + h - t, w, t, c, 1.0);
+    fill_rect(img, x, y, t, h, c, 1.0);
+    fill_rect(img, x + w - t, y, t, h, c, 1.0);
+}
+
+/// Box-drawing character as lines from the cell centre, the way terminals draw them, so borders join.
+fn draw_arms(img: &mut RgbImage, x0: i32, y0: i32, cw: i32, ch: i32, arms: [u8; 4], c: Rgb) {
+    let t = ((cw as f32) / 10.0).round().max(1.0) as i32;
+    let (mx, my) = (x0 + cw / 2, y0 + ch / 2);
+    let gap = t + 1;
+    for (dir, w) in arms.into_iter().enumerate() {
+        let offsets: Vec<(i32, i32)> = match w {
+            0 => continue,
+            1 => vec![(0, t)],
+            2 => vec![(0, 2 * t + 1)],
+            _ => vec![(-gap, t), (gap, t)],
+        };
+        for (off, th) in offsets {
+            let reach = if w == 3 { gap + t } else { th / 2 + 1 };
+            match dir {
+                0 => fill_rect(img, x0, my + off - th / 2, mx - x0 + reach, th, c, 1.0),
+                1 => fill_rect(img, mx - reach + 1, my + off - th / 2, x0 + cw - mx + reach - 1, th, c, 1.0),
+                2 => fill_rect(img, mx + off - th / 2, y0, th, my - y0 + reach, c, 1.0),
+                _ => fill_rect(img, mx + off - th / 2, my - reach + 1, th, y0 + ch - my + reach - 1, c, 1.0),
+            }
+        }
+    }
+}
+
+/// Rasterize cells: background, then box lines and block elements as shapes, other characters with the font.
+pub fn render_screen(s: &Screen, fonts: &Fonts) -> RgbImage {
+    let (cw, ch) = (fonts.cw as i32, fonts.ch as i32);
+    let mut img = RgbImage::from_pixel(s.cols as u32 * cw as u32, s.rows as u32 * ch as u32, Px([DEFAULT_BG.0, DEFAULT_BG.1, DEFAULT_BG.2]));
+    for r in 0..s.rows {
+        for c in 0..s.cols {
+            let cell = s.at(r, c);
+            if cell.width == 0 {
+                continue;
+            }
+            let (x, y, w) = (c as i32 * cw, r as i32 * ch, cell.width.max(1) as i32 * cw);
+            let fg = if cell.dim { cell.fg.mix(cell.bg, 0.5) } else { cell.fg };
+            fill_rect(&mut img, x, y, w, ch, cell.bg, 1.0);
+            let glyph = cell.first_char();
+            match glyph {
+                ' ' => {}
+                '█' => fill_rect(&mut img, x, y, w, ch, fg, 1.0),
+                '▀' => fill_rect(&mut img, x, y, w, ch / 2, fg, 1.0),
+                '▄' => fill_rect(&mut img, x, y + ch / 2, w, ch - ch / 2, fg, 1.0),
+                '▌' => fill_rect(&mut img, x, y, w / 2, ch, fg, 1.0),
+                '▐' => fill_rect(&mut img, x + w / 2, y, w - w / 2, ch, fg, 1.0),
+                '░' | '▒' | '▓' => fill_rect(&mut img, x, y, w, ch, fg, match glyph { '░' => 0.25, '▒' => 0.5, _ => 0.75 }),
+                _ => match boxchars::arms(glyph).filter(|_| boxchars::is_box_char(glyph)) {
+                    Some(a) => draw_arms(&mut img, x, y, cw, ch, a, fg),
+                    None => {
+                        let drawn = cell.ch.is_empty() || fonts.glyph(&mut img, glyph, x as f32, y as f32, fonts.px, fg);
+                        if !drawn {
+                            stroke_rect(&mut img, x + 2, y + ch / 4, w - 4, ch / 2, 1, fg); // missing glyph
+                        }
+                    }
+                },
+            }
+            if cell.underline {
+                fill_rect(&mut img, x, y + ch - 2, w, 1, fg, 1.0);
+            }
+        }
+    }
+    img
+}
+
+fn kind_color(k: Kind) -> Rgb {
+    match k {
+        Kind::Box => Rgb(0, 160, 255),
+        Kind::Bar | Kind::Block | Kind::Row | Kind::Chip => Rgb(255, 200, 0),
+        Kind::Rule => Rgb(255, 120, 0),
+        Kind::Text => Rgb(90, 220, 90),
+        Kind::Glyph => Rgb(255, 90, 255),
+    }
+}
+
+pub const TOP: i32 = 22;
+pub const LEFT: i32 = 56;
+
+/// Screen image framed by rulers (columns every 5, every row), with zone lines and letters, and
+/// numbered object outlines. Tags sit left of each object, or at a box's top-right corner.
+pub fn overlay(screen: &RgbImage, cols: usize, rows: usize, objs: &[Obj], zones: &Zones, fonts: &Fonts) -> RgbImage {
+    let (sw, sh) = (screen.width() as i32, screen.height() as i32);
+    let (cw, ch) = (sw as f32 / cols as f32, sh as f32 / rows as f32);
+    let mut img = RgbImage::from_pixel((sw + LEFT + 4) as u32, (sh + TOP + 4) as u32, Px([12, 12, 12]));
+    image::imageops::replace(&mut img, screen, LEFT as i64, TOP as i64);
+    let (cx, cy) = (|c: f32| LEFT + (c * cw).round() as i32, |r: f32| TOP + (r * ch).round() as i32);
+    let ruler = Rgb(200, 200, 200);
+    let small = 11.0;
+    for c in 0..cols {
+        let x = cx(c as f32 + 0.5);
+        fill_rect(&mut img, x, TOP - 4, 1, 3, Rgb(140, 140, 140), 1.0);
+        if c % 5 == 0 {
+            let label = c.to_string();
+            let w = fonts.text(&mut RgbImage::new(1, 1), &label, 0.0, 0.0, small, ruler);
+            fonts.text(&mut img, &label, x as f32 - w / 2.0, 2.0, small, ruler);
+        }
+    }
+    for r in 0..rows {
+        let label = r.to_string();
+        fonts.text(&mut img, &label, 2.0, cy(r as f32 + 0.5) as f32 - small * 0.6, small, ruler);
+    }
+    let zone = Rgb(255, 0, 255);
+    for &e in &zones.col_edges[1..zones.col_edges.len() - 1] {
+        fill_rect(&mut img, cx(e as f32) - 1, TOP, 2, sh, zone, 0.45);
+    }
+    for &e in &zones.row_edges[1..zones.row_edges.len() - 1] {
+        fill_rect(&mut img, LEFT, cy(e as f32) - 1, sw, 2, zone, 0.45);
+    }
+    for zi in 0..zones.rows {
+        for zj in 0..zones.cols {
+            let (x, y) = (cx(zones.col_edges[zj] as f32), cy(zones.row_edges[zi] as f32));
+            let letter = zones.letter(zi, zj).to_string();
+            fill_rect(&mut img, x, y, 17, 19, Rgb(120, 0, 120), 0.6);
+            fonts.text(&mut img, &letter, x as f32 + 3.0, y as f32 + 1.0, 15.0, Rgb(255, 220, 255));
+        }
+    }
+    for o in objs {
+        let [r0, c0, r1, c1] = o.cells;
+        let (x, y) = (cx(c0 as f32), cy(r0 as f32));
+        let (w, h) = (cx(c1 as f32 + 1.0) - x, cy(r1 as f32 + 1.0) - y);
+        stroke_rect(&mut img, x, y, w, h, if o.kind == Kind::Box { 2 } else { 1 }, kind_color(o.kind));
+    }
+    for o in objs {
+        let [r0, c0, r1, c1] = o.cells;
+        let (x, y) = (cx(c0 as f32), cy(r0 as f32));
+        let (w, h) = (cx(c1 as f32 + 1.0) - x, cy(r1 as f32 + 1.0) - y);
+        let tag = o.id.to_string();
+        let tw = fonts.text(&mut RgbImage::new(1, 1), &tag, 0.0, 0.0, small, Rgb(0, 0, 0)).ceil() as i32 + 3;
+        let th = 13;
+        let (mut tx, ty) = if o.kind == Kind::Box { (x + w - tw - 3, y + 2) } else { (x - tw - 1, y + (h - th) / 2) };
+        if tx < 20 {
+            tx = x + w + 1;
+        }
+        fill_rect(&mut img, tx, ty, tw, th, kind_color(o.kind), 1.0);
+        fonts.text(&mut img, &tag, tx as f32 + 1.5, ty as f32, small, Rgb(0, 0, 0));
+    }
+    img
+}

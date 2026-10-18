@@ -1,0 +1,19 @@
+{
+  "protocol": 2,
+  "name": "reference-separate",
+  "slot": "separate",
+  "version": "0.1.0",
+  "command": [
+    "python3",
+    "-I",
+    "-B",
+    "entrant.py"
+  ],
+  "sources": [
+    "cells"
+  ],
+  "inputs": [],
+  "params": {},
+  "uses_model": false,
+  "description": "Detection reference regression fixture"
+}
