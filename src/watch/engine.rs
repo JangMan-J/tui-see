@@ -8,9 +8,11 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+use crate::eye::{SubWindowTracker, VelocityChange};
 use crate::screen::{Cell, Screen};
 use crate::watch::entrant::{keyframe_budget, Entrant, Limits};
 use crate::watch::null;
+use crate::watch::presets::{self, RecurrenceState};
 
 pub const CAP_NS: u64 = 5_000_000_000;
 pub const MAX_TRANSIENTS: usize = 256;
@@ -135,6 +137,9 @@ pub struct Delivery {
     pub since_baseline_ns: u64,
     pub at_floor: bool,
     pub frames_folded: usize,
+    pub subframe_motion: Value,
+    pub velocity: Value,
+    pub velocity_changes: Vec<VelocityChange>,
 }
 
 struct Hist {
@@ -153,6 +158,17 @@ pub struct Slots {
 }
 
 impl Slots {
+    /// Built-in native Rust slot presets requiring zero external subprocesses.
+    pub fn preset() -> Slots {
+        Slots {
+            detect: Entrant::builtin("detect", "exact").unwrap(),
+            separate: Entrant::builtin("separate", "recurrence").unwrap(),
+            decide: Entrant::builtin("decide", "quiet").unwrap(),
+            refresh: Entrant::builtin("refresh", "cadence").unwrap(),
+            compose: Entrant::builtin("compose", "objects").unwrap(),
+            rank: Entrant::builtin("rank", "state-priority").unwrap(),
+        }
+    }
     pub fn all(&self) -> [&Entrant; 6] {
         [&self.detect, &self.separate, &self.decide, &self.refresh, &self.compose, &self.rank]
     }
@@ -200,10 +216,13 @@ pub struct Engine {
     /// Harness-level violations (the cap), not attributed to one entrant.
     pub cap_violations: Vec<(u64, u64)>,
     pub last_seq: u64,
+    recurrence_state: RecurrenceState,
+    subwindow: Option<SubWindowTracker>,
 }
 
 impl Engine {
     pub fn new(slots: Slots, pane: &str, theme: Value, seed: u64, mode: &str, cols: usize, rows: usize) -> Engine {
+        let recurrence_state = RecurrenceState::from_params(&slots.separate.params);
         Engine {
             slots,
             limits: Limits::for_grid(cols, rows),
@@ -235,6 +254,8 @@ impl Engine {
             deliveries_since_keyframe: 0,
             cap_violations: Vec::new(),
             last_seq: 0,
+            recurrence_state,
+            subwindow: None,
         }
     }
 
@@ -276,6 +297,8 @@ impl Engine {
         self.force_keyframe = true;
         self.animations.clear();
         self.anim_rects.clear();
+        self.recurrence_state.reset();
+        self.subwindow = None;
     }
 
     /// The reference frame after a reset. It becomes the watch's baseline.
@@ -285,6 +308,8 @@ impl Engine {
             let msg = json!({"type": "prime", "frame": frame.view(&e.inputs)});
             Self::simple(e, &msg, "ok", call_ms);
         }
+        self.recurrence_state.prime(&frame.screen);
+        self.subwindow = Some(SubWindowTracker::new(frame.screen.clone(), frame.t / 1_000_000));
         self.last_seq = frame.seq;
         self.recent_frames.push_back(frame.t);
         if self.recent_frames.len() > RECENT {
@@ -348,6 +373,10 @@ impl Engine {
             self.recent_frames.pop_front();
         }
         self.frames_since += 1;
+        match &mut self.subwindow {
+            Some(sw) => { sw.step(&frame.screen, t / 1_000_000); }
+            None => { self.subwindow = Some(SubWindowTracker::new(frame.screen.clone(), t / 1_000_000)); }
+        }
         let changes = self.detect(&frame);
         let (significant, anims) = self.separate(&frame, &changes);
         self.animations = anims;
@@ -422,6 +451,9 @@ impl Engine {
     fn separate(&mut self, frame: &Frame, changes: &[(Rect, String)]) -> (BTreeSet<(usize, usize)>, Vec<Value>) {
         let changed: BTreeSet<(usize, usize)> = changes.iter().flat_map(|(r, _)| rect_cells(r)).collect();
         let e = &mut self.slots.separate;
+        if e.builtin.as_deref() == Some("recurrence") {
+            return self.recurrence_state.separate(frame.t, &frame.screen, &changed);
+        }
         let change_json: Vec<Value> = changes.iter().map(|(r, k)| json!({"rect": r, "kind": k, "mag": null})).collect();
         let req = json!({"type": "separate", "frame": frame.view(&e.inputs), "changes": change_json});
         let null = |c: &BTreeSet<(usize, usize)>| (c.clone(), Vec::new());
@@ -551,7 +583,11 @@ impl Engine {
                 req["frame"] = cur.view(&e.inputs);
             }
         }
-        let resp = e.call(&req, self.limits.call_ms).unwrap_or_else(|| null::decide(allowed));
+        let resp = if e.builtin.as_deref() == Some("quiet") {
+            presets::decide_quiet(&e.params, t, self.baseline_t, self.limits.min_delivery_ms, pend.cells, pend.transients, pend.first_t, pend.last_t, animations_changed)
+        } else {
+            e.call(&req, self.limits.call_ms).unwrap_or_else(|| null::decide(allowed))
+        };
         match resp["type"].as_str() {
             Some("hold") => {
                 let wt = resp.get("wake_t").cloned().unwrap_or(Value::Null);
@@ -609,21 +645,32 @@ impl Engine {
             true
         } else {
             let e = &mut self.slots.refresh;
-            let req = json!({
-                "type": "refresh", "t": t,
-                "since_keyframe_ns": self.last_keyframe_t.map_or(0, |k| t.saturating_sub(k)),
-                "deliveries_since_keyframe": self.deliveries_since_keyframe,
-                "changed_cells": pend.cells, "total_cells": cur.screen.cols * cur.screen.rows, "settled": settled,
-            });
-            match e.call(&req, call_ms) {
-                None => true,
-                Some(resp) => match (resp["type"].as_str(), resp.get("keyframe").and_then(Value::as_bool)) {
-                    (Some("refresh"), Some(k)) => k,
-                    _ => {
-                        e.violation("malformed refresh", &req);
-                        true
-                    }
-                },
+            if e.builtin.as_deref() == Some("cadence") {
+                presets::refresh_cadence(
+                    &e.params,
+                    self.last_keyframe_t.map_or(0, |k| t.saturating_sub(k)),
+                    self.deliveries_since_keyframe,
+                    pend.cells,
+                    cur.screen.cols * cur.screen.rows,
+                )
+            } else {
+                let req = json!({
+                    "type": "refresh", "t": t,
+                    "since_keyframe_ns": self.last_keyframe_t.map_or(0, |k| t.saturating_sub(k)),
+                    "deliveries_since_keyframe": self.deliveries_since_keyframe,
+                    "changed_cells": pend.cells, "settled": settled,
+                    "total_cells": cur.screen.cols * cur.screen.rows,
+                });
+                match e.call(&req, call_ms) {
+                    None => true,
+                    Some(resp) => match (resp["type"].as_str(), resp.get("keyframe").and_then(Value::as_bool)) {
+                        (Some("refresh"), Some(k)) => k,
+                        _ => {
+                            e.violation("malformed refresh", &req);
+                            true
+                        }
+                    },
+                }
             }
         };
         let budget = if keyframe { self.limits.keyframe_budget_bytes } else { self.limits.budget_bytes };
@@ -636,24 +683,39 @@ impl Engine {
         let significant = self.significant_rects();
         let (items, image_bytes) = {
             let e = &mut self.slots.compose;
-            let req = json!({
-                "type": "compose", "t": t, "keyframe": keyframe, "budget_bytes": budget,
-                "baseline": self.baseline.as_ref().map(|b| b.view(&e.inputs)),
-                "current": cur.view(&e.inputs),
-                "significant": significant, "transients": transients, "transients_dropped": dropped,
-                "animations": self.animations, "focus": self.focus,
-                "settled": settled, "since_baseline_ns": since_baseline, "frames_folded": pend.frames,
-            });
-            let null = || (null::compose(&cur.screen), 0u64);
-            match e.call(&req, call_ms) {
-                None => null(),
-                Some(resp) => match validate_composed(&resp, &cur.screen, keyframe, e.scratch_dir()) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        e.violation(err, &req);
-                        null()
-                    }
-                },
+            if e.builtin.as_deref() == Some("objects") {
+                (
+                    presets::compose_objects(
+                        keyframe,
+                        budget,
+                        self.baseline.as_ref().map(|b| &b.screen),
+                        &cur.screen,
+                        &significant,
+                        &transients,
+                        &self.animations,
+                    ),
+                    0u64,
+                )
+            } else {
+                let req = json!({
+                    "type": "compose", "t": t, "keyframe": keyframe, "budget_bytes": budget,
+                    "baseline": self.baseline.as_ref().map(|b| b.view(&e.inputs)),
+                    "current": cur.view(&e.inputs),
+                    "significant": significant, "transients": transients, "transients_dropped": dropped,
+                    "animations": self.animations, "focus": self.focus,
+                    "settled": settled, "since_baseline_ns": since_baseline, "frames_folded": pend.frames,
+                });
+                let null = || (null::compose(&cur.screen), 0u64);
+                match e.call(&req, call_ms) {
+                    None => null(),
+                    Some(resp) => match validate_composed(&resp, &cur.screen, keyframe, e.scratch_dir()) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            e.violation(err, &req);
+                            null()
+                        }
+                    },
+                }
             }
         };
         let composed = items.len();
@@ -676,15 +738,19 @@ impl Engine {
             if !e.inputs.is_empty() {
                 req["frame"] = cur.view(&e.inputs);
             }
-            let mut keep = match e.call(&req, call_ms) {
-                None => null::rank(&items, budget),
-                Some(resp) => match validate_ranked(&resp, &items, keyframe) {
-                    Ok(k) => k,
-                    Err(err) => {
-                        e.violation(err, &req);
-                        null::rank(&items, budget)
-                    }
-                },
+            let mut keep = if e.builtin.as_deref() == Some("state-priority") {
+                presets::rank_state_priority(&e.params, &items, keyframe, budget)
+            } else {
+                match e.call(&req, call_ms) {
+                    None => null::rank(&items, budget),
+                    Some(resp) => match validate_ranked(&resp, &items, keyframe) {
+                        Ok(k) => k,
+                        Err(err) => {
+                            e.violation(err, &req);
+                            null::rank(&items, budget)
+                        }
+                    },
+                }
             };
             // Over budget: drop from the end and record a violation.
             let mut over = false;
@@ -706,6 +772,16 @@ impl Engine {
         }
         let bytes = text.len();
         let anim_rects: Vec<Rect> = self.anim_rects.iter().cloned().collect();
+        let (subframe_motion, velocity, velocity_changes) = match &mut self.subwindow {
+            Some(sw) => {
+                let summary = sw.summary();
+                let vel = summary.get("velocity").cloned().unwrap_or(Value::Null);
+                let vc = sw.velocity_changes.clone();
+                sw.advance_baseline();
+                (summary, vel, vc)
+            }
+            None => (Value::Null, Value::Null, Vec::new()),
+        };
         self.deliveries.push(Delivery {
             n,
             t,
@@ -728,6 +804,9 @@ impl Engine {
             since_baseline_ns: since_baseline,
             at_floor: since_baseline == self.limits.min_delivery_ms * 1_000_000,
             frames_folded: pend.frames,
+            subframe_motion,
+            velocity,
+            velocity_changes,
         });
         // 5. new baseline
         self.baseline = Some(cur);

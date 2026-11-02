@@ -165,15 +165,37 @@ impl Entrant {
         }
     }
 
-    /// A built-in entrant: `detect=exact`. Answers in-process, no protocol.
+    /// A built-in entrant: `detect=exact`, `separate=recurrence`, `decide=quiet`, `refresh=cadence`,
+    /// `compose=objects`, `rank=state-priority`. Answers in-process, no external subprocess.
     pub fn builtin(slot: &str, name: &str) -> Result<Entrant, String> {
+        Self::builtin_with_params(slot, name, &[])
+    }
+
+    pub fn builtin_with_params(slot: &str, name: &str, overrides: &[(String, String)]) -> Result<Entrant, String> {
         match (slot, name) {
-            ("detect", "exact") => {}
+            ("detect", "exact")
+            | ("separate", "recurrence")
+            | ("decide", "quiet")
+            | ("refresh", "cadence")
+            | ("compose", "objects")
+            | ("rank", "state-priority") => {}
             _ => return Err(format!("no built-in entrant {slot}={name}")),
         }
         let mut e = Entrant::null(slot);
         e.name = name.to_string();
         e.builtin = Some(name.to_string());
+        for (k, v) in overrides {
+            let val = if let Ok(n) = v.parse::<i64>() {
+                Value::from(n)
+            } else if let Ok(f) = v.parse::<f64>() {
+                Value::from(f)
+            } else if matches!(v.to_ascii_lowercase().as_str(), "true" | "false") {
+                Value::from(v.eq_ignore_ascii_case("true"))
+            } else {
+                Value::from(v.as_str())
+            };
+            e.params.insert(k.clone(), val);
+        }
         Ok(e)
     }
 

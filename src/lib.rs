@@ -2,6 +2,7 @@
 //! addressable objects on a lettered grid, as text and as an overlay image.
 
 pub mod act_at;
+pub mod delta;
 pub mod steer;
 pub mod guard;
 pub mod eye;

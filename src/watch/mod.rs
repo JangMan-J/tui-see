@@ -7,5 +7,6 @@ pub mod gauntlet;
 pub mod live;
 pub mod entrant;
 pub mod null;
+pub mod presets;
 pub mod replay;
 pub mod score;

@@ -255,3 +255,154 @@ pub fn overlay(screen: &RgbImage, cols: usize, rows: usize, objs: &[Obj], zones:
     }
     img
 }
+
+pub const DELTA_TOP: i32 = 38;
+
+/// Compute the padded crop rectangle `[r0, c0, r1, c1]` (inclusive) around `changed_rects`.
+pub fn delta_crop_rect(changed_rects: &[[usize; 4]], rows: usize, cols: usize, pad: usize) -> Option<[usize; 4]> {
+    if changed_rects.is_empty() || rows == 0 || cols == 0 {
+        return None;
+    }
+    let min_r = changed_rects.iter().map(|r| r[0]).min()?;
+    let min_c = changed_rects.iter().map(|r| r[1]).min()?;
+    let max_r = changed_rects.iter().map(|r| r[2]).max()?.min(rows - 1);
+    let max_c = changed_rects.iter().map(|r| r[3]).max()?.min(cols - 1);
+    Some([
+        min_r.saturating_sub(pad),
+        min_c.saturating_sub(pad),
+        (max_r + pad).min(rows - 1),
+        (max_c + pad).min(cols - 1),
+    ])
+}
+
+/// Rasterize only the cropped bounding box of changed regions, with exact cell coordinates stamped
+/// in the header, absolute row/column rulers, changed-cell highlights, and numbered object overlays.
+pub fn render_delta_overlay(
+    s: &Screen,
+    changed_rects: &[[usize; 4]],
+    objs: &[Obj],
+    pad: usize,
+    fonts: &Fonts,
+) -> Option<(RgbImage, [usize; 4], [usize; 4])> {
+    let crop = delta_crop_rect(changed_rects, s.rows, s.cols, pad)?;
+    let [cr0, cc0, cr1, cc1] = crop;
+    let min_r = changed_rects.iter().map(|r| r[0]).min()?;
+    let min_c = changed_rects.iter().map(|r| r[1]).min()?;
+    let max_r = changed_rects.iter().map(|r| r[2]).max()?.min(s.rows - 1);
+    let max_c = changed_rects.iter().map(|r| r[3]).max()?.min(s.cols - 1);
+    let changed_bbox = [min_r, min_c, max_r, max_c];
+
+    let (cw, ch) = (fonts.cw as i32, fonts.ch as i32);
+    let crop_cols = cc1 - cc0 + 1;
+    let crop_rows = cr1 - cr0 + 1;
+    let (sw, sh) = (crop_cols as i32 * cw, crop_rows as i32 * ch);
+
+    // Ensure minimum width so the stamped coordinate header is never clipped.
+    let header_str = format!("DELTA r{cr0}-{cr1} c{cc0}-{cc1} (changed r{min_r}-{max_r} c{min_c}-{max_c})");
+    let small = 11.0;
+    let header_w = fonts.text(&mut RgbImage::new(1, 1), &header_str, 0.0, 0.0, small, Rgb(255, 255, 255)).ceil() as i32 + 16;
+    let canvas_w = (sw + LEFT + 8).max(header_w + 8) as u32;
+    let canvas_h = (sh + DELTA_TOP + 6) as u32;
+
+    let mut sub_img = RgbImage::from_pixel(sw as u32, sh as u32, Px([DEFAULT_BG.0, DEFAULT_BG.1, DEFAULT_BG.2]));
+    for r in cr0..=cr1 {
+        for c in cc0..=cc1 {
+            let cell = s.at(r, c);
+            if cell.width == 0 {
+                continue;
+            }
+            let (x, y, w) = ((c - cc0) as i32 * cw, (r - cr0) as i32 * ch, cell.width.max(1) as i32 * cw);
+            let fg = if cell.dim { cell.fg.mix(cell.bg, 0.5) } else { cell.fg };
+            fill_rect(&mut sub_img, x, y, w, ch, cell.bg, 1.0);
+            let glyph = cell.first_char();
+            match glyph {
+                ' ' => {}
+                '█' => fill_rect(&mut sub_img, x, y, w, ch, fg, 1.0),
+                '▀' => fill_rect(&mut sub_img, x, y, w, ch / 2, fg, 1.0),
+                '▄' => fill_rect(&mut sub_img, x, y + ch / 2, w, ch - ch / 2, fg, 1.0),
+                '▌' => fill_rect(&mut sub_img, x, y, w / 2, ch, fg, 1.0),
+                '▐' => fill_rect(&mut sub_img, x + w / 2, y, w - w / 2, ch, fg, 1.0),
+                '░' | '▒' | '▓' => fill_rect(&mut sub_img, x, y, w, ch, fg, match glyph { '░' => 0.25, '▒' => 0.5, _ => 0.75 }),
+                _ => match boxchars::arms(glyph).filter(|_| boxchars::is_box_char(glyph)) {
+                    Some(a) => draw_arms(&mut sub_img, x, y, cw, ch, a, fg),
+                    None => {
+                        let drawn = cell.ch.is_empty() || fonts.glyph(&mut sub_img, glyph, x as f32, y as f32, fonts.px, fg);
+                        if !drawn {
+                            stroke_rect(&mut sub_img, x + 2, y + ch / 4, w - 4, ch / 2, 1, fg);
+                        }
+                    }
+                },
+            }
+            if cell.underline {
+                fill_rect(&mut sub_img, x, y + ch - 2, w, 1, fg, 1.0);
+            }
+        }
+    }
+
+    let mut img = RgbImage::from_pixel(canvas_w, canvas_h, Px([12, 12, 12]));
+    // Stamp coordinate banner in the top header strip.
+    fill_rect(&mut img, 0, 0, canvas_w as i32, 17, Rgb(24, 34, 48), 1.0);
+    fonts.text(&mut img, &header_str, 6.0, 2.0, small, Rgb(110, 220, 255));
+
+    image::imageops::replace(&mut img, &sub_img, LEFT as i64, DELTA_TOP as i64);
+    let cx = |c_abs: f32| LEFT + ((c_abs - cc0 as f32) * cw as f32).round() as i32;
+    let cy = |r_abs: f32| DELTA_TOP + ((r_abs - cr0 as f32) * ch as f32).round() as i32;
+
+    let ruler = Rgb(200, 200, 200);
+    for c in cc0..=cc1 {
+        let x = cx(c as f32 + 0.5);
+        fill_rect(&mut img, x, DELTA_TOP - 4, 1, 3, Rgb(140, 140, 140), 1.0);
+        if c == cc0 || c == cc1 || c % 5 == 0 {
+            let label = c.to_string();
+            let w = fonts.text(&mut RgbImage::new(1, 1), &label, 0.0, 0.0, small, ruler);
+            fonts.text(&mut img, &label, x as f32 - w / 2.0, 19.0, small, ruler);
+        }
+    }
+    for r in cr0..=cr1 {
+        let label = r.to_string();
+        fonts.text(&mut img, &label, 2.0, cy(r as f32 + 0.5) as f32 - small * 0.6, small, ruler);
+    }
+
+    // Highlight changed rects inside the crop.
+    for &[r0, c0, r1, c1] in changed_rects {
+        let (rr0, cc_0, rr1, cc_1) = (r0.max(cr0), c0.max(cc0), r1.min(cr1), c1.min(cc1));
+        if rr0 <= rr1 && cc_0 <= cc_1 {
+            let (x, y) = (cx(cc_0 as f32), cy(rr0 as f32));
+            let (w, h) = (cx(cc_1 as f32 + 1.0) - x, cy(rr1 as f32 + 1.0) - y);
+            fill_rect(&mut img, x, y, w, h, Rgb(255, 200, 0), 0.10);
+            stroke_rect(&mut img, x, y, w, h, 1, Rgb(255, 180, 0));
+        }
+    }
+
+    // Draw intersecting numbered objects with their exact full-screen IDs.
+    let intersecting: Vec<&Obj> = objs
+        .iter()
+        .filter(|o| {
+            let [r0, c0, r1, c1] = o.cells;
+            r0 <= cr1 && r1 >= cr0 && c0 <= cc1 && c1 >= cc0
+        })
+        .collect();
+    for o in &intersecting {
+        let [r0, c0, r1, c1] = o.cells;
+        let (rr0, cc_0, rr1, cc_1) = (r0.max(cr0), c0.max(cc0), r1.min(cr1), c1.min(cc1));
+        let (x, y) = (cx(cc_0 as f32), cy(rr0 as f32));
+        let (w, h) = (cx(cc_1 as f32 + 1.0) - x, cy(rr1 as f32 + 1.0) - y);
+        stroke_rect(&mut img, x, y, w, h, if o.kind == Kind::Box { 2 } else { 1 }, kind_color(o.kind));
+    }
+    for o in &intersecting {
+        let [r0, c0, r1, c1] = o.cells;
+        let (rr0, cc_0, rr1, cc_1) = (r0.max(cr0), c0.max(cc0), r1.min(cr1), c1.min(cc1));
+        let (x, y) = (cx(cc_0 as f32), cy(rr0 as f32));
+        let (w, h) = (cx(cc_1 as f32 + 1.0) - x, cy(rr1 as f32 + 1.0) - y);
+        let tag = o.id.to_string();
+        let tw = fonts.text(&mut RgbImage::new(1, 1), &tag, 0.0, 0.0, small, Rgb(0, 0, 0)).ceil() as i32 + 3;
+        let th = 13;
+        let (mut tx, ty) = if o.kind == Kind::Box { (x + w - tw - 3, y + 2) } else { (x - tw - 1, y + (h - th) / 2) };
+        if tx < 20 {
+            tx = x + w + 1;
+        }
+        fill_rect(&mut img, tx, ty, tw, th, kind_color(o.kind), 1.0);
+        fonts.text(&mut img, &tag, tx as f32 + 1.5, ty as f32, small, Rgb(0, 0, 0));
+    }
+    Some((img, crop, changed_bbox))
+}

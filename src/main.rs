@@ -56,6 +56,27 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Capture a 5 Hz rate-limited cropped PNG image-delta and sub-window velocity report for a live pane.
+    Delta {
+        /// Zellij pane id, for example terminal_3 or 3.
+        #[arg(long)]
+        pane: String,
+        /// Zellij session; default the current one.
+        #[arg(long)]
+        session: Option<String>,
+        /// Minimum delivery interval in milliseconds (rate floor, default 200 ms = 5 Hz ceiling).
+        #[arg(long, default_value_t = jing_sight::delta::DEFAULT_MIN_DELIVERY_MS)]
+        min_delivery_ms: u64,
+        /// Force a full-screen keyframe instead of a cropped delta.
+        #[arg(long)]
+        keyframe: bool,
+        /// Print JSON instead of the text summary.
+        #[arg(long)]
+        json: bool,
+        /// Also copy the delta/keyframe PNG here (when image_bytes > 0).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Opt-in bounded axis steering with logged wall/avoid guards.
     Steer {
         #[arg(long)]
@@ -279,6 +300,25 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&jing_sight::eye::observe(session.as_deref(), &pane)?).unwrap());
             Ok(())
         }
+        Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out } => {
+            let d = jing_sight::delta::observe_delta(&jing_sight::delta::DeltaOptions {
+                session,
+                pane,
+                min_delivery_ms,
+                force_keyframe: keyframe,
+            })?;
+            if let Some(out) = out {
+                if !d.png.is_empty() {
+                    std::fs::write(&out, &d.png).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&d.json).unwrap());
+            } else {
+                print!("{}", d.text);
+            }
+            Ok(())
+        }
         Cmd::Guard { pane, session, avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon } => {
             let v=jing_sight::guard::run(session.as_deref(), &pane, &avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon)?;
             println!("{v}");
@@ -424,6 +464,18 @@ mod cli_tests {
             }, _=>panic!("wrong command")
         }
         assert!(Cli::try_parse_from(["jing-sight","guard","--pane","1","--status","--stop"]).is_err());
+    }
+    #[test]
+    fn delta_cli_defaults() {
+        match Cli::try_parse_from(["jing-sight", "delta", "--pane", "terminal_3"]).unwrap().cmd {
+            Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out } => {
+                assert_eq!(pane, "terminal_3");
+                assert!(session.is_none());
+                assert_eq!(min_delivery_ms, 200);
+                assert!(!keyframe && !json && out.is_none());
+            }
+            _ => panic!("wrong command"),
+        }
     }
 }
 

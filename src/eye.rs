@@ -26,12 +26,14 @@ pub fn observe(session: Option<&str>, pane: &str) -> Result<Value, String> {
     let mut value = describe_state(&screen, previous.as_ref().map(|s| &s.screen), previous.as_ref().map(|s| &s.observation));
     let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
     add_timing(&mut value, previous.as_ref().map(|p| at_ms.saturating_sub(p.at_ms)));
-    let saved = Saved { screen, observation: value.clone(), at_ms };
+    let saved = Saved { screen: screen.clone(), observation: value.clone(), at_ms };
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     use std::io::Write;
     let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
     file.write_all(&serde_json::to_vec(&saved).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    // Also feed intermediate frame observations into the pane's 5 Hz delta tracker if active.
+    let _ = crate::delta::ingest_from_eye(&session_key, &id, &screen, at_ms);
     value["pane"] = json!(id);
     value["session"] = json!(session.map(str::to_owned).or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok()));
     value["snapshot"] = json!(format!("{:016x}", h.finish()));
@@ -46,6 +48,300 @@ pub fn describe(screen: &Screen) -> Value {
 pub fn describe_with_prev(screen: &Screen, prev_screen: Option<&Screen>) -> Value {
     let prev = prev_screen.map(|s| describe_state(s, None, None));
     describe_state(screen, prev_screen, prev.as_ref())
+}
+
+/// Stateful single-step observation with timing applied.
+pub fn describe_step(screen: &Screen, prev_screen: Option<&Screen>, prev_obs: Option<&Value>, dt_ms: Option<u64>) -> Value {
+    let mut v = describe_state(screen, prev_screen, prev_obs);
+    add_timing(&mut v, dt_ms);
+    v
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct VelocityChange {
+    pub marker_id: String,
+    pub glyph: String,
+    pub from_velocity: Option<[i64; 2]>,
+    pub to_velocity: [i64; 2],
+    pub from_pos: [usize; 2],
+    pub at_pos: [usize; 2],
+    pub at_ms: u64,
+    pub velocity_step_dt_ms: Option<u64>,
+    pub reversal: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct MarkerSubWindow {
+    pub marker_id: String,
+    pub glyph: String,
+    pub fg: crate::screen::Rgb,
+    pub bg: crate::screen::Rgb,
+    pub baseline_pos: [usize; 2],
+    pub pos: [usize; 2],
+    pub prev_pos: Option<[usize; 2]>,
+    pub net_delta: [i64; 2],
+    pub step_delta: [i64; 2],
+    pub velocity: Option<[i64; 2]>,
+    pub velocity_step_dt_ms: Option<u64>,
+    pub velocity_age_ms: Option<u64>,
+    pub peak_displacement: [i64; 2],
+    pub peak_manhattan: u64,
+    pub total_path_cells: u64,
+    pub direction_reversals: usize,
+    pub bounced: bool,
+    pub wall_dist: Value,
+    pub state: String,
+    pub path: Vec<Value>,
+}
+
+/// Tracks marker trajectories, velocity changes, bounces/reversals, and occlusions across
+/// intermediate frames between two rate-limited (e.g. 5 Hz / 200 ms) deliveries.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SubWindowTracker {
+    pub baseline_screen: Screen,
+    pub baseline_obs: Value,
+    pub baseline_at_ms: u64,
+    pub last_screen: Screen,
+    pub last_obs: Value,
+    pub last_at_ms: u64,
+    pub frames_folded: usize,
+    pub markers: std::collections::BTreeMap<String, MarkerSubWindow>,
+    pub velocity_changes: Vec<VelocityChange>,
+    pub occluded: Vec<Value>,
+    pub touched_cells: std::collections::BTreeSet<(usize, usize)>,
+}
+
+impl SubWindowTracker {
+    pub fn new(screen: Screen, at_ms: u64) -> Self {
+        let mut obs = describe_state(&screen, None, None);
+        add_timing(&mut obs, None);
+        let markers = Self::init_markers(&obs, at_ms);
+        Self {
+            baseline_screen: screen.clone(),
+            baseline_obs: obs.clone(),
+            baseline_at_ms: at_ms,
+            last_screen: screen,
+            last_obs: obs,
+            last_at_ms: at_ms,
+            frames_folded: 0,
+            markers,
+            velocity_changes: Vec::new(),
+            occluded: Vec::new(),
+            touched_cells: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn init_markers(obs: &Value, at_ms: u64) -> std::collections::BTreeMap<String, MarkerSubWindow> {
+        let mut map = std::collections::BTreeMap::new();
+        for m in obs["markers"].as_array().into_iter().flatten() {
+            if m["state"] == "occluded" { continue; }
+            let Some(id) = m["marker_id"].as_str() else { continue };
+            let pos = position(m);
+            let vel = vector(&m["velocity"]);
+            let fg: crate::screen::Rgb = serde_json::from_value(m["fg"].clone()).unwrap_or(crate::screen::DEFAULT_FG);
+            let bg: crate::screen::Rgb = serde_json::from_value(m["bg"].clone()).unwrap_or(crate::screen::DEFAULT_BG);
+            map.insert(id.to_string(), MarkerSubWindow {
+                marker_id: id.to_string(),
+                glyph: m["glyph"].as_str().unwrap_or(" ").to_string(),
+                fg,
+                bg,
+                baseline_pos: pos,
+                pos,
+                prev_pos: m["prev_pos"].as_array().and_then(|a| Some([a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize])),
+                net_delta: [0, 0],
+                step_delta: [0, 0],
+                velocity: (vel != [0, 0]).then_some(vel),
+                velocity_step_dt_ms: m["velocity_step_dt_ms"].as_u64(),
+                velocity_age_ms: m["velocity_age_ms"].as_u64(),
+                peak_displacement: [0, 0],
+                peak_manhattan: 0,
+                total_path_cells: 0,
+                direction_reversals: 0,
+                bounced: false,
+                wall_dist: m["wall_dist"].clone(),
+                state: "active".into(),
+                path: vec![json!({"pos": pos, "at_ms": at_ms, "step_delta": [0, 0], "dt_ms": null})],
+            });
+        }
+        map
+    }
+
+    /// Observe one intermediate (or delivery) frame and accumulate sub-window velocity/bounce metrics.
+    pub fn step(&mut self, screen: &Screen, at_ms: u64) -> Value {
+        let dt_ms = at_ms.saturating_sub(self.last_at_ms);
+        for r in 0..screen.rows.max(self.last_screen.rows) {
+            for c in 0..screen.cols.max(self.last_screen.cols) {
+                let a = (r < self.last_screen.rows && c < self.last_screen.cols).then(|| self.last_screen.at(r, c));
+                let b = (r < screen.rows && c < screen.cols).then(|| screen.at(r, c));
+                if a != b {
+                    self.touched_cells.insert((r, c));
+                }
+            }
+        }
+        let obs = describe_step(screen, Some(&self.last_screen), Some(&self.last_obs), Some(dt_ms));
+        self.frames_folded += 1;
+        for occ in obs["occluded"].as_array().into_iter().flatten() {
+            let mut o = occ.clone();
+            o["at_ms"] = json!(at_ms);
+            self.occluded.push(o);
+        }
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for m in obs["markers"].as_array().into_iter().flatten() {
+            let Some(id) = m["marker_id"].as_str() else { continue };
+            seen_ids.insert(id.to_string());
+            if m["state"] == "occluded" {
+                if let Some(entry) = self.markers.get_mut(id) {
+                    entry.state = "occluded".into();
+                }
+                continue;
+            }
+            let pos = position(m);
+            let step_d = vector(&m["delta"]);
+            let vel = vector(&m["velocity"]);
+            let fg: crate::screen::Rgb = serde_json::from_value(m["fg"].clone()).unwrap_or(crate::screen::DEFAULT_FG);
+            let bg: crate::screen::Rgb = serde_json::from_value(m["bg"].clone()).unwrap_or(crate::screen::DEFAULT_BG);
+            let glyph = m["glyph"].as_str().unwrap_or(" ").to_string();
+            let entry = self.markers.entry(id.to_string()).or_insert_with(|| MarkerSubWindow {
+                marker_id: id.to_string(),
+                glyph: glyph.clone(),
+                fg,
+                bg,
+                baseline_pos: pos,
+                pos,
+                prev_pos: None,
+                net_delta: [0, 0],
+                step_delta: [0, 0],
+                velocity: None,
+                velocity_step_dt_ms: None,
+                velocity_age_ms: None,
+                peak_displacement: [0, 0],
+                peak_manhattan: 0,
+                total_path_cells: 0,
+                direction_reversals: 0,
+                bounced: false,
+                wall_dist: m["wall_dist"].clone(),
+                state: "active".into(),
+                path: vec![json!({"pos": pos, "at_ms": at_ms, "step_delta": [0, 0], "dt_ms": dt_ms})],
+            });
+            let from_pos = entry.pos;
+            let disp = [pos[0] as i64 - entry.baseline_pos[0] as i64, pos[1] as i64 - entry.baseline_pos[1] as i64];
+            let manhattan = disp[0].unsigned_abs() + disp[1].unsigned_abs();
+            if manhattan > entry.peak_manhattan {
+                entry.peak_manhattan = manhattan;
+                entry.peak_displacement = disp;
+            }
+            let step_len = step_d[0].unsigned_abs() + step_d[1].unsigned_abs();
+            entry.total_path_cells += step_len;
+            if step_d != [0, 0] {
+                let prev_v = entry.velocity;
+                let reversal = prev_v.is_some_and(|pv| pv[0] * step_d[0] < 0 || pv[1] * step_d[1] < 0);
+                if prev_v != Some(step_d) {
+                    if reversal {
+                        entry.direction_reversals += 1;
+                        entry.bounced = true;
+                    }
+                    self.velocity_changes.push(VelocityChange {
+                        marker_id: id.to_string(),
+                        glyph: glyph.clone(),
+                        from_velocity: prev_v,
+                        to_velocity: step_d,
+                        from_pos,
+                        at_pos: pos,
+                        at_ms,
+                        velocity_step_dt_ms: Some(dt_ms),
+                        reversal,
+                    });
+                }
+                entry.velocity = Some(step_d);
+                entry.velocity_step_dt_ms = Some(dt_ms);
+                entry.velocity_age_ms = Some(0);
+            } else {
+                if vel != [0, 0] && entry.velocity.is_none() {
+                    entry.velocity = Some(vel);
+                }
+                entry.velocity_age_ms = m["velocity_age_ms"].as_u64();
+            }
+            entry.glyph = glyph;
+            entry.fg = fg;
+            entry.bg = bg;
+            entry.prev_pos = Some(from_pos);
+            entry.pos = pos;
+            entry.net_delta = disp;
+            entry.step_delta = step_d;
+            entry.wall_dist = m["wall_dist"].clone();
+            entry.state = "active".into();
+            entry.path.push(json!({"pos": pos, "at_ms": at_ms, "step_delta": step_d, "dt_ms": dt_ms}));
+        }
+        self.last_screen = screen.clone();
+        self.last_obs = obs.clone();
+        self.last_at_ms = at_ms;
+        obs
+    }
+
+    /// Build the sub-window velocity & motion summary for a delivery.
+    pub fn summary(&self) -> Value {
+        let mut peak_disp = [0i64, 0i64];
+        let mut peak_m = 0u64;
+        let mut total_reversals = 0usize;
+        let mut vel_list = Vec::new();
+        let markers: Vec<&MarkerSubWindow> = self.markers.values().collect();
+        for m in &markers {
+            if m.peak_manhattan > peak_m {
+                peak_m = m.peak_manhattan;
+                peak_disp = m.peak_displacement;
+            }
+            total_reversals += m.direction_reversals;
+            if m.velocity.is_some() || m.peak_manhattan > 0 || m.bounced {
+                vel_list.push(json!({
+                    "marker_id": m.marker_id,
+                    "glyph": m.glyph,
+                    "baseline_pos": m.baseline_pos,
+                    "pos": m.pos,
+                    "net_delta": m.net_delta,
+                    "velocity": m.velocity,
+                    "velocity_step_dt_ms": m.velocity_step_dt_ms,
+                    "velocity_age_ms": m.velocity_age_ms,
+                    "peak_displacement": m.peak_displacement,
+                    "direction_reversals": m.direction_reversals,
+                    "bounced": m.bounced,
+                    "wall_dist": m.wall_dist,
+                }));
+            }
+        }
+        json!({
+            "frames_folded": self.frames_folded,
+            "window_dt_ms": self.last_at_ms.saturating_sub(self.baseline_at_ms),
+            "peak_displacement": peak_disp,
+            "direction_reversals": total_reversals,
+            "bounced": total_reversals > 0,
+            "velocity": vel_list,
+            "velocity_changes": self.velocity_changes,
+            "occluded": self.occluded,
+            "markers": markers,
+        })
+    }
+
+    /// Advance the baseline to the latest observed screen after a 5 Hz delivery, retaining marker IDs and velocities.
+    pub fn advance_baseline(&mut self) {
+        self.baseline_screen = self.last_screen.clone();
+        self.baseline_obs = self.last_obs.clone();
+        self.baseline_at_ms = self.last_at_ms;
+        self.frames_folded = 0;
+        self.velocity_changes.clear();
+        self.occluded.clear();
+        self.touched_cells.clear();
+        let mut next_markers = Self::init_markers(&self.last_obs, self.last_at_ms);
+        for (id, m) in &mut next_markers {
+            if let Some(old) = self.markers.get(id) {
+                if m.velocity.is_none() {
+                    m.velocity = old.velocity;
+                    m.velocity_step_dt_ms = old.velocity_step_dt_ms;
+                    m.velocity_age_ms = old.velocity_age_ms;
+                }
+            }
+        }
+        self.markers = next_markers;
+    }
 }
 
 fn describe_state(screen: &Screen, prev_screen: Option<&Screen>, prev: Option<&Value>) -> Value {

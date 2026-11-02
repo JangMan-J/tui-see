@@ -66,6 +66,20 @@ pub struct GridParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeltaParams {
+    /// Zellij pane to read, for example "terminal_3" or "3".
+    pub pane: String,
+    /// Zellij session. Default: the session this server runs in.
+    pub session: Option<String>,
+    /// Minimum delivery interval in milliseconds (rate floor). Default 200 (5 Hz ceiling).
+    pub min_delivery_ms: Option<u64>,
+    /// Force a full-screen keyframe instead of a cropped delta. Default false.
+    pub keyframe: Option<bool>,
+    /// Return the cropped delta (or keyframe) PNG image when changed. Default true.
+    pub image: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ActAtParams {
     pub pane: String,
     pub session: Option<String>,
@@ -119,6 +133,32 @@ fn fail(msg: String) -> Result<CallToolResult, rmcp::ErrorData> {
 impl Server {
     pub fn new() -> Self {
         Self { tool_router: Self::tool_router() }
+    }
+
+    #[tool(
+        description = "Capture a 5 Hz rate-limited cropped PNG image-delta and sub-window velocity report for an explicit live Zellij pane. Compares against the pane's saved delta baseline ($XDG_RUNTIME_DIR/jing/sight/delta-<session>-<pane>.json under flock), enforcing min_delivery_ms (default 200ms = 5 updates/sec ceiling) and automatic full-screen keyframe every 5000ms or when >50% of cells changed. Renders only the padded bounding box of changed regions with numbered object overlays and cell coordinates stamped in the header, and preserves intermediate sub-window marker velocity, peak displacement, direction reversals/bounces, velocity_step_dt_ms, and occluded events.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn delta(&self, Parameters(p): Parameters<DeltaParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let opts = crate::delta::DeltaOptions {
+            session: p.session.clone(),
+            pane: p.pane.clone(),
+            min_delivery_ms: p.min_delivery_ms.unwrap_or(crate::delta::DEFAULT_MIN_DELIVERY_MS),
+            force_keyframe: p.keyframe.unwrap_or(false),
+        };
+        match tokio::task::spawn_blocking(move || crate::delta::observe_delta(&opts)).await {
+            Ok(Ok(d)) => {
+                let mut content = vec![ContentBlock::text(d.text)];
+                if p.image.unwrap_or(true) && !d.png.is_empty() {
+                    content.push(ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&d.png), "image/png"));
+                }
+                let mut result = CallToolResult::success(content);
+                result.structured_content = Some(d.json);
+                Ok(result)
+            }
+            Ok(Err(e)) => fail(e),
+            Err(e) => fail(format!("internal error: {e}")),
+        }
     }
 
     #[tool(description = "Read exact box interiors, cursor, chips and persistent per-pane markers (marker_id, pos, prev_pos, delta, wall_dist), plus occluded cell overwrites. Delta is per-poll displacement; velocity retains the last nonzero displacement with velocity_age_ms and velocity_step_dt_ms. One eye consumer owns a pane baseline. Live ANSI panes only; no game-specific interpretation.", annotations(read_only_hint = true, open_world_hint = false))]
@@ -310,7 +350,7 @@ mod tests {
         let srv = Server::new();
         let mut names: Vec<String> = srv.tool_router.list_all().into_iter().map(|t| t.name.into_owned()).collect();
         names.sort();
-        assert_eq!(names, vec!["act_at", "grid", "guard", "input", "look", "panes", "steer", "wait"]);
+        assert_eq!(names, vec!["act_at", "delta", "grid", "guard", "input", "look", "panes", "steer", "wait"]);
         let legacy_prefix = ["t", "u", "i", "_"].concat();
         for clean in &names {
             assert!(srv.get_tool(clean).is_some());
