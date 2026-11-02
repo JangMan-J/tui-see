@@ -1,13 +1,13 @@
-# tuisee watch: entrant specification
+# jing-sight watch: entrant specification
 
-Protocol version 2. Status: specification v4.2, 2026-10-12 13:00 (v4.1 plus the §9 coverage note on replaced changes; this is what `tuisee gauntlet` implements). Supersedes v3 and protocol version 1. The harness that runs entrants is not built yet. This document defines the interface it will implement.
+Protocol version 2. Status: specification v4.2, 2026-10-12 13:00 (v4.1 plus the §9 coverage note on replaced changes; this is what `jing-sight gauntlet` implements). Supersedes v3 and protocol version 1. The harness that runs entrants is not built yet. This document defines the interface it will implement.
 
 Changes from v3, after reviews 004 to 006:
 - Delivery rate floor: `limits.min_delivery_ms` (default 200); an early `deliver` is deferred, not a violation (sections 3.3, 5, 6.3, 9).
 - What `reset` does to a watch's pending set and deliveries (section 5).
 - Live-mode timing: frames queue while an entrant works, and `detect`/`separate` run at the source's render cadence (section 8).
 
-Changes from version 1, after review `tuisee-spec-review-001`:
+Changes from version 1, after review `spec-review-001`:
 - Transients cover every intermediate state a cell showed since the baseline, not only states that reverted (sections 5, 6.5).
 - `decide` may deliver when the animation list changed since the last delivery; new field `animations_changed` (section 6.3).
 - Keyframe coverage exempts box-drawing and block-element cells from the text check and resolves nested items (section 6.5).
@@ -18,11 +18,11 @@ Changes from version 1, after review `tuisee-spec-review-001`:
 - The 2 ms figure is gone; `call_ms` is the only time limit (section 8).
 - Restyle coverage is reported separately by the scorer (section 9).
 
-This document is the full contract for writing an entrant. An entrant written to it plugs into tuisee without changes to tuisee's code. The document deliberately says nothing about which approach is expected to do well.
+This document is the full contract for writing an entrant. An entrant written to it plugs into `jing-sight` without changes to `jing-sight`'s code. The document deliberately says nothing about which approach is expected to do well.
 
 ## 1. What an entrant is
 
-`tuisee watch` sits between a terminal UI and an agent. It receives every render of a terminal pane and hands the agent only what changed since the agent's last delivery, at the right moment, with a full frame from time to time. The work is split into six steps, called slots:
+`jing-sight watch` sits between a terminal UI and an agent. It receives every render of a terminal pane and hands the agent only what changed since the agent's last delivery, at the right moment, with a full frame from time to time. The work is split into six steps, called slots:
 
 | Slot | Question it answers |
 |---|---|
@@ -119,7 +119,7 @@ The entrant never serves two watches at once.
  "params": {"quiet_ms": 100}, "seed": 1234567, "mode": "replay",
  "source": "cells", "pane": "terminal_0", "cols": 80, "rows": 24,
  "theme": {"fg": "#cccccc", "bg": "#1c1c1e"},
- "scratch_dir": "/run/user/1000/tuisee/scratch/7f3a/decide",
+ "scratch_dir": "/run/user/1000/jing/sight/scratch/7f3a/decide",
  "limits": {"ready_ms": 60000, "call_ms": 2000, "budget_bytes": 4000, "keyframe_budget_bytes": 16000, "min_delivery_ms": 200}}
 ```
 
@@ -189,7 +189,7 @@ One render of the pane.
     {"fg": "#000000", "bg": "#cdcd00", "bold": true, "dim": false, "underline": false}
   ],
   "raw": ["\u001b[1;30;43mRDY\u001b[0m", "界 x"],
-  "pixels": {"path": "/run/user/1000/tuisee/scratch/7f3a/frames/3.png", "cell_w": 11, "cell_h": 24},
+  "pixels": {"path": "/run/user/1000/jing/sight/scratch/7f3a/frames/3.png", "cell_w": 11, "cell_h": 24},
   "objects": [{"id": 1, "kind": "chip", "rect": [0, 0, 0, 2], "text": "RDY", "parent": null}]
 }
 ```
@@ -205,7 +205,7 @@ One render of the pane.
 | `style_table` | with `cells` | Styles indexed by `style_index`. `fg` and `bg` are effective colours after reverse video, with defaults resolved from `theme`. Valid only for this frame |
 | `raw` | if requested, `cells` source only | Rows exactly as the source delivered them, ANSI styling included. Zellij trims trailing blanks |
 | `pixels` | if requested; always for `image` sources | A PNG of exactly the pane viewport, `cols × cell_w` by `rows × cell_h` pixels, top-left at cell (0, 0). For `cells` sources the harness renders it with a fixed font and the theme. The file exists only until the entrant answers the request that contains it. An entrant that compares frames, such as a `detect` entrant, must decode or copy the file before it answers, because the previous frame's file is gone by the next request |
-| `objects` | if requested, `cells` source only | The numbered objects tuisee's `tui_look` reports: `id`, `kind` (`box`, `bar`, `block`, `row`, `chip`, `rule`, `text`, `glyph`), `rect`, `text` (string or null), and `parent` (id or null) |
+| `objects` | if requested, `cells` source only | The numbered objects `jing-sight`'s `look` reports: `id`, `kind` (`box`, `bar`, `block`, `row`, `chip`, `rule`, `text`, `glyph`), `rect`, `text` (string or null), and `parent` (id or null) |
 
 ### 4.2 Change
 
@@ -556,4 +556,4 @@ The first `deliver` came 180 ms after `baseline_t`, inside the 200 ms floor, so 
 
 ## 11. Checking an entrant
 
-The harness will provide `tuisee entrant check <dir> [--recording <file>]`. It will run the entrant against development recordings, apply every rule in section 8, run it twice to check determinism, and print the violations. Until that command exists, the examples in sections 6 and 10 are the reference for message shapes.
+The harness will provide `jing-sight entrant check <dir> [--recording <file>]`. It will run the entrant against development recordings, apply every rule in section 8, run it twice to check determinism, and print the violations. Until that command exists, the examples in sections 6 and 10 are the reference for message shapes.

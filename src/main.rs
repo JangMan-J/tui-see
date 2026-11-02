@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use tuisee::frames;
-use tuisee::look::{self, Options, Source};
-use tuisee::zellij;
+use jing_sight::frames;
+use jing_sight::look::{self, Options, Source};
+use jing_sight::zellij;
 
-/// Terminal UI vision for agents: numbered objects, lettered zones, and an overlay image.
+/// Jing Sight: terminal UI vision for agents (numbered objects, lettered zones, and an overlay image).
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "jing-sight", version)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -162,7 +162,7 @@ enum Cmd {
         /// Fixture command, after `--`.
         #[arg(last = true, requires = "record")]
         fixture: Vec<String>,
-        /// Oracle path given to the fixture as TUISEE_ORACLE (with --record).
+        /// Oracle path given to the fixture as JING_SIGHT_ORACLE (with --record).
         #[arg(long, requires = "record")]
         oracle: Option<PathBuf>,
         /// Recording length in milliseconds (with --record).
@@ -196,7 +196,7 @@ enum Cmd {
         /// Instead of a pane: run this fixture command (after `--`) in an owned background session.
         #[arg(last = true)]
         fixture: Vec<String>,
-        /// Oracle path given to the fixture as TUISEE_ORACLE.
+        /// Oracle path given to the fixture as JING_SIGHT_ORACLE.
         #[arg(long)]
         oracle: Option<PathBuf>,
         /// Stop after this many milliseconds; default: when the pane closes.
@@ -276,21 +276,21 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Grid { pane, session, json: _ } => {
-            println!("{}", serde_json::to_string_pretty(&tuisee::eye::observe(session.as_deref(), &pane)?).unwrap());
+            println!("{}", serde_json::to_string_pretty(&jing_sight::eye::observe(session.as_deref(), &pane)?).unwrap());
             Ok(())
         }
         Cmd::Guard { pane, session, avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon } => {
-            let v=tuisee::guard::run(session.as_deref(), &pane, &avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon)?;
+            let v=jing_sight::guard::run(session.as_deref(), &pane, &avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon)?;
             println!("{v}");
             if v["stage"]=="refused" { Err("guard refused".into()) } else { Ok(()) }
         }
         Cmd::Steer { pane, session, row, col, avoid_glyph, safe_hold, timeout_ms, max_stale_ms } => {
-            let value = tuisee::steer::steer(session.as_deref(), &pane, row.zip(col).map(|(r,c)| [r,c]), &avoid_glyph, safe_hold, timeout_ms, max_stale_ms)?;
+            let value = jing_sight::steer::steer(session.as_deref(), &pane, row.zip(col).map(|(r,c)| [r,c]), &avoid_glyph, safe_hold, timeout_ms, max_stale_ms)?;
             println!("{value}");
             if value["stage"] == "refused" { Err("steer refused; inspect action log".into()) } else { Ok(()) }
         }
         Cmd::ActAt { pane, session, row, col, key, from_row, from_col, step_row, step_col, timeout_ms } => {
-            let result = tuisee::act_at::act_at(session.as_deref(), &pane, row, col, key.as_deref(), from_row.zip(from_col).map(|(r,c)| [r,c]), step_row, step_col, timeout_ms)?;
+            let result = jing_sight::act_at::act_at(session.as_deref(), &pane, row, col, key.as_deref(), from_row.zip(from_col).map(|(r,c)| [r,c]), step_row, step_col, timeout_ms)?;
             println!("{result}");
             if result["reason"].is_string() { Err("act-at refused; key not fired".into()) } else { Ok(()) }
         }
@@ -302,12 +302,12 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Input { pane, session, text, keys } => {
-            let receipt = tuisee::interact::input(session.as_deref(), &pane, &keys, text.as_deref())?;
+            let receipt = jing_sight::interact::input(session.as_deref(), &pane, &keys, text.as_deref())?;
             println!("{receipt}");
             Ok(())
         }
         Cmd::Wait { pane, session, contains, timeout_ms } => {
-            let result = tuisee::interact::wait(session.as_deref(), &pane, &contains, timeout_ms)?;
+            let result = jing_sight::interact::wait(session.as_deref(), &pane, &contains, timeout_ms)?;
             println!("{result}");
             if result["matched"] == true { Ok(()) } else { Err("visible-text deadline elapsed".into()) }
         }
@@ -315,7 +315,7 @@ fn run(cli: Cli) -> Result<(), String> {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?
-            .block_on(tuisee::mcp::serve()),
+            .block_on(jing_sight::mcp::serve()),
         Cmd::Frames { from_zellij_jsonl, record, fixture, oracle, duration_ms, cols, rows, dt_ms, name, note, out } => {
             let file = std::fs::File::create(&out).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             let mut w = std::io::BufWriter::new(file);
@@ -330,8 +330,8 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Watch { pane, session, fixture, oracle, duration_ms, record, entrants, combo, seed, json } => {
-            use tuisee::watch::{combo as cb, live, replay};
-            let scratch = std::env::temp_dir().join(format!("tuisee-watch-{}", std::process::id()));
+            use jing_sight::watch::{combo as cb, live, replay};
+            let scratch = std::env::temp_dir().join(format!("jing-sight-watch-{}", std::process::id()));
             let slots = cb::load(&combo, &entrants, &scratch)?;
             let opts = live::LiveOptions {
                 session: session.as_deref(),
@@ -355,9 +355,9 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Run { frames: path, entrants, combo, seed, text, json } => {
-            use tuisee::watch::{combo as cb, replay};
+            use jing_sight::watch::{combo as cb, replay};
             let rec = replay::Recording::load(&path)?;
-            let scratch = std::env::temp_dir().join(format!("tuisee-run-{}", std::process::id()));
+            let scratch = std::env::temp_dir().join(format!("jing-sight-run-{}", std::process::id()));
             let slots = cb::load(&combo, &entrants, &scratch)?;
             let engine = replay::run(&rec, slots, seed)?;
             let report = replay::report(&rec, &engine);
@@ -374,13 +374,13 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Gauntlet { recordings, entrants, combos, seed, jobs, out } => {
-            use tuisee::watch::gauntlet;
+            use jing_sight::watch::gauntlet;
             let recs = gauntlet::find_recordings(&recordings)?;
             if recs.is_empty() {
                 return Err(format!("no *.frames.ndjson in {}", recordings.display()));
             }
             let combos = gauntlet::parse_combos(&combos)?;
-            let scratch = std::env::temp_dir().join(format!("tuisee-gauntlet-{}", std::process::id()));
+            let scratch = std::env::temp_dir().join(format!("jing-sight-gauntlet-{}", std::process::id()));
             let jobs = jobs.max(1);
             let tasks: Vec<(usize, usize)> = (0..recs.len()).flat_map(|r| (0..combos.len()).map(move |c| (r, c))).collect();
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -417,19 +417,19 @@ mod cli_tests {
     use super::*;
     #[test]
     fn guard_defaults_and_conflicts() {
-        match Cli::try_parse_from(["tuisee","guard","--pane","terminal_1"]).unwrap().cmd {
+        match Cli::try_parse_from(["jing-sight","guard","--pane","terminal_1"]).unwrap().cmd {
             Cmd::Guard { ttl_ms,max_actions,max_stale_ms,status,stop,daemon,.. } => {
                 assert_eq!((ttl_ms,max_actions,max_stale_ms),(60000,64,5000));
                 assert!(!status && !stop && !daemon);
             }, _=>panic!("wrong command")
         }
-        assert!(Cli::try_parse_from(["tuisee","guard","--pane","1","--status","--stop"]).is_err());
+        assert!(Cli::try_parse_from(["jing-sight","guard","--pane","1","--status","--stop"]).is_err());
     }
 }
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
-        eprintln!("tuisee: {e}");
+        eprintln!("jing-sight: {e}");
         std::process::exit(1);
     }
 }

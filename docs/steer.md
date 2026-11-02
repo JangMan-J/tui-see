@@ -1,8 +1,8 @@
 # Bounded steering
 
-`tuisee steer --pane terminal_3 --session love --row 24 --col 35 --avoid-glyph x --safe-hold --timeout-ms 5000`
+`jing-sight steer --pane terminal_3 --session love --row 24 --col 35 --avoid-glyph x --safe-hold --timeout-ms 5000`
 
-`steer` is opt-in input, not an observer. MCP exposes the same operation as `tui_steer` (`avoid_glyph` is an array). Coordinates are zero-based. Row and column must be supplied together. Without a target, `--safe-hold` is required. The timeout is 1–60000 ms.
+`steer` is opt-in input, not an observer. MCP exposes the same operation as `steer` (`avoid_glyph` is an array). Coordinates are zero-based. Row and column must be supplied together. Without a target, `--safe-hold` is required. The timeout is 1–60000 ms.
 
 The operation requires exactly one active chip and an enclosing box. It uses the Eye tracker, checks box borders and supplied avoid glyphs, and dispatches one arrow per observed position change. It tries row then column when both reduce Manhattan distance, using an unblocked axis; it does not search around obstacles or select targets.
 

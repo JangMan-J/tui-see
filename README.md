@@ -1,6 +1,6 @@
-# tuisee
+# Jing Sight (`jing-sight`)
 
-Terminal UI vision for agents. `tuisee` reads a Zellij pane or a terminal screenshot and returns numbered objects: boxes, colour bands, buttons, rules, and text. Each object has a zone letter and cell coordinates. An overlay image carries the same numbers, so an agent can say "object 31" instead of estimating where something is.
+Terminal UI vision for coding agents. **Jing Sight** (`jing-sight`) reads a Zellij pane or a terminal screenshot and returns numbered objects: boxes, colour bands, buttons, rules, and text. Each object has a zone letter and cell coordinates. An overlay image carries the same numbers, so an agent can say "object 31" instead of estimating where something is.
 
 The live harness also sends explicit input and waits for visible text.
 See [LIVE-HARNESS.md](LIVE-HARNESS.md) for the agent loop, build steps, and owned fzf demonstration.
@@ -11,23 +11,27 @@ The input receipt confirms dispatch only, never the intended effect.
 Pi starts the MCP server on demand. Register it once:
 
 ```sh
-pi mcp add tuisee --exposure direct \
-  --description "Terminal UI vision: read a Zellij pane or terminal screenshot as numbered objects with zone letters, cell coordinates, and an overlay image." \
-  -- ~/.local/bin/tuisee mcp
+pi mcp add sight --exposure deferred \
+  --description "Jing Sight terminal vision: read a Zellij pane or terminal screenshot as a deterministic scene graph (numbered boxes, colour bands, chips, text) with zone letters, cell coordinates, and an overlay image." \
+  -- ~/.local/bin/jing-sight mcp
 pi mcp list
 ```
 
-New sessions have four tools after the server binary is updated.
+New sessions have the tools after the server binary is updated.
 Restart the MCP server or run `/reload` in a running session.
 
 | Tool | What it does |
 |---|---|
-| `mcp__tuisee__tui_panes` | Lists Zellij terminal panes: id, size in cells, title, tab, focus, and which pane is the calling agent |
-| `mcp__tuisee__tui_look` | Returns the object list, the overlay image, and the same data as JSON in `structuredContent` |
-| `mcp__tuisee__tui_input` | Sends one key or literal text to an explicit pane and reports dispatch |
-| `mcp__tuisee__tui_wait` | Waits for literal visible text within a bounded deadline |
+| `mcp__sight__panes` | Lists Zellij terminal panes: id, size in cells, title, tab, focus, and which pane is the calling agent |
+| `mcp__sight__look` | Returns the object list, the overlay image, and the same data as JSON in `structuredContent` |
+| `mcp__sight__input` | Sends one key or literal text to an explicit pane and reports dispatch |
+| `mcp__sight__wait` | Waits for literal visible text within a bounded deadline |
+| `mcp__sight__grid` | Reads exact box interiors, cursor, chips, and persistent per-pane markers |
+| `mcp__sight__act_at` | Moves a live cursor chip to absolute row/col using one arrow per verified step |
+| `mcp__sight__steer` | Opt-in bounded axis steering toward explicit row/col with logged wall/avoid guards |
+| `mcp__sight__guard` | Arms, inspects, or stops a persistent opt-in wall/avoid reflex |
 
-`tui_look` arguments:
+`look` arguments:
 - `pane`: a pane id, for example `terminal_3` or `3`.
 - Instead of `pane`: `image_path` (PNG or JPEG terminal screenshot) with `cols` and `rows`. Window chrome and padding around the terminal are found automatically.
 - `viewport`: screenshots only. The terminal area inside the image as `x,y,w,h` pixels, when detection gets it wrong.
@@ -43,7 +47,7 @@ The observation and wait tools are read-only. The input tool can change the targ
 ```text
 pane terminal_1 · session work · "lazygit"
 100x30 cells · cursor r12 c4 · snapshot 3f9a1c2e · zones A-L (3x4, row-major) · 45 objects
-overlay /run/user/1000/tuisee/3f9a1c2e.png
+overlay /run/user/1000/jing/sight/3f9a1c2e.png
 #23  box   G  r9-15    c52-85  "Confirm"  in #8
 #31  chip  G  r13      c60-64  "Yes"  in #23
 #32  chip  G  r13      c72-75  "No"  in #23
@@ -71,11 +75,11 @@ A band that holds exactly one text run absorbs it, so `chip "Yes"` is one object
 ## Command line
 
 ```sh
-tuisee panes
-tuisee look --pane terminal_3
-tuisee look --pane 3 --json --out /tmp/screen.png
-tuisee look --image shot.png --cols 120 --rows 40
-tuisee look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
+jing-sight panes
+jing-sight look --pane terminal_3
+jing-sight look --pane 3 --json --out /tmp/screen.png
+jing-sight look --image shot.png --cols 120 --rows 40
+jing-sight look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
 ```
 
 ## How it works
@@ -95,8 +99,8 @@ tuisee look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
   - Boxes are rectangular holes in a 3-pixel-per-cell frame of line arms, with title gaps bridged.
   - Rules are leftover line cells.
   - Text is runs of ink.
-- **Rendering:** box-drawing and block characters are drawn as shapes, the way terminals draw them. Other glyphs come from fontconfig's `monospace` font (override with `TUISEE_FONT`).
-- **Overlay files:** written to `$XDG_RUNTIME_DIR/tuisee` (override with `TUISEE_DIR`); the newest 32 are kept.
+- **Rendering:** box-drawing and block characters are drawn as shapes, the way terminals draw them. Other glyphs come from fontconfig's `monospace` font (override with `JING_SIGHT_FONT`).
+- **Overlay files:** written to `$XDG_RUNTIME_DIR/jing/sight` (falling back to `/run/user/$UID/jing/sight`, override with `JING_SIGHT_DIR`); the newest 32 are kept.
 
 ## Tests
 

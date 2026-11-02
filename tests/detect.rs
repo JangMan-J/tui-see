@@ -1,7 +1,7 @@
-use tuisee::features::Features;
-use tuisee::render::{render_screen, Fonts};
-use tuisee::screen::Screen;
-use tuisee::shapes::{annotate, assemble, attach_text, Kind, Obj, Rect, Zones};
+use jing_sight::features::Features;
+use jing_sight::render::{render_screen, Fonts};
+use jing_sight::screen::Screen;
+use jing_sight::shapes::{annotate, assemble, attach_text, Kind, Obj, Rect, Zones};
 
 fn cells_path(s: &Screen) -> Vec<Obj> {
     let mut objs = annotate(assemble(&Features::from_screen(s)), &Zones::new(3, 4, s.rows, s.cols));
@@ -110,7 +110,7 @@ fn pixels_agree_with_cells() {
 mod screenshots {
     use super::*;
     use image::{Rgb, RgbImage};
-    use tuisee::grid;
+    use jing_sight::grid;
 
     /// Objects from a screenshot: find the viewport (or use `given`), crop, then the pixel path.
     fn from_shot(img: &RgbImage, cols: usize, rows: usize, given: Option<&str>) -> (grid::Viewport, Vec<Obj>) {

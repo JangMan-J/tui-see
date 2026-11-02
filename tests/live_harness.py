@@ -7,8 +7,9 @@ import subprocess
 import time
 import uuid
 
-ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "tuisee/target/debug/tuisee"
+PROJECT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT.parent
+BIN = PROJECT / "target/debug/jing-sight"
 OUT = ROOT / "verification/live-checkpoint/mcp-smoke.json"
 SESSION = "tdrv-checkpoint-" + uuid.uuid4().hex[:10]
 report = {"session": SESSION, "events": [], "checks": [], "success": False}
@@ -89,10 +90,10 @@ try:
     report["versions"] = {
         "zellij": command(["zellij", "--version"]).strip(),
         "fzf": command(["fzf", "--version"]).strip(),
-        "tuisee": command([str(BIN), "--version"]).strip(),
+        "jing-sight": command([str(BIN), "--version"]).strip(),
     }
     command(["zellij", "attach", "--create-background", SESSION, "options",
-             "--default-layout", str(ROOT / "tuisee/tests/fixtures/fzf-checkpoint.kdl")])
+             "--default-layout", str(PROJECT / "tests/fixtures/fzf-checkpoint.kdl")])
     created = True
     client = Client()
     client.request("initialize", {
@@ -101,7 +102,7 @@ try:
     })
     client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
     tools = client.request("tools/list", {})["tools"]
-    check({"tui_input", "tui_wait", "tui_look", "tui_panes"} <= {t["name"] for t in tools},
+    check({"input", "wait", "look", "panes"} <= {t["name"] for t in tools},
           "four real MCP tools registered")
     # Session startup is asynchronous; retry only this read-only discovery.
     until = time.monotonic() + 3
@@ -114,34 +115,34 @@ try:
         time.sleep(.05)
     check(pane is not None, "owned pane available")
     target = {"session": SESSION, "pane": f"terminal_{pane['id']}"}
-    client.call("tui_panes", {"session": SESSION})
-    initial = client.call("tui_wait", {**target, "contains": "> alpha", "timeout_ms": 3000})
+    client.call("panes", {"session": SESSION})
+    initial = client.call("wait", {**target, "contains": "> alpha", "timeout_ms": 3000})
     check(initial["structuredContent"]["matched"], "alpha initially current")
-    client.call("tui_look", {**target, "image": False})
-    invalid = client.call("tui_input", {**target, "keys": ["Down"], "text": "gamma"}, allow_error=True)
+    client.call("look", {**target, "image": False})
+    invalid = client.call("input", {**target, "keys": ["Down"], "text": "gamma"}, allow_error=True)
     check(invalid.get("isError"), "mixed input refused without dispatch")
-    empty_mixed = client.call("tui_input", {**target, "keys": ["Down"], "text": ""}, allow_error=True)
+    empty_mixed = client.call("input", {**target, "keys": ["Down"], "text": ""}, allow_error=True)
     check(empty_mixed.get("isError"), "empty text does not bypass mixed-input refusal")
-    batch = client.call("tui_input", {**target, "keys": ["Down", "Enter"]}, allow_error=True)
+    batch = client.call("input", {**target, "keys": ["Down", "Enter"]}, allow_error=True)
     check(batch.get("isError"), "key batches refused")
-    client.call("tui_input", {**target, "text": "be"})
-    filtered = client.call("tui_wait", {**target, "contains": "1/3", "timeout_ms": 3000})
+    client.call("input", {**target, "text": "be"})
+    filtered = client.call("wait", {**target, "contains": "1/3", "timeout_ms": 3000})
     check(filtered["structuredContent"]["matched"], "literal text filters to beta")
-    client.call("tui_input", {**target, "keys": ["Ctrl u"]})
-    reset = client.call("tui_wait", {**target, "contains": "> alpha", "timeout_ms": 3000})
+    client.call("input", {**target, "keys": ["Ctrl u"]})
+    reset = client.call("wait", {**target, "contains": "> alpha", "timeout_ms": 3000})
     check(reset["structuredContent"]["matched"], "clear query restores alpha")
-    receipt = client.call("tui_input", {**target, "keys": ["Down"]})
+    receipt = client.call("input", {**target, "keys": ["Down"]})
     check(receipt["structuredContent"]["stage"] == "backend-dispatched", "dispatch-only receipt")
-    selected = client.call("tui_wait", {**target, "contains": "> beta", "timeout_ms": 3000})
+    selected = client.call("wait", {**target, "contains": "> beta", "timeout_ms": 3000})
     check(selected["structuredContent"]["matched"], "beta becomes current")
-    look = client.call("tui_look", {**target, "image": False})
+    look = client.call("look", {**target, "image": False})
     objects = look["structuredContent"]["objects"]
     check(any("beta" in (obj.get("text") or "") for obj in objects), "confirming look contains beta")
-    client.call("tui_input", {**target, "keys": ["Enter"]})
-    accepted = client.call("tui_wait", {**target, "contains": "SELECTED: beta", "timeout_ms": 3000})
+    client.call("input", {**target, "keys": ["Enter"]})
+    accepted = client.call("wait", {**target, "contains": "SELECTED: beta", "timeout_ms": 3000})
     check(accepted["structuredContent"]["matched"], "fzf accepted beta")
-    client.call("tui_look", {**target, "image": False})
-    timeout = client.call("tui_wait", {**target, "contains": "NEVER-EXPECTED-CHECKPOINT", "timeout_ms": 100})
+    client.call("look", {**target, "image": False})
+    timeout = client.call("wait", {**target, "contains": "NEVER-EXPECTED-CHECKPOINT", "timeout_ms": 100})
     check(not timeout["structuredContent"]["matched"], "missing state returns no match")
     check(timeout["structuredContent"]["timed_out"], "missing state reports timeout")
     report["success"] = True

@@ -12,9 +12,10 @@ import time
 import uuid
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-BIN = ROOT / "tuisee/target/debug/tuisee"
-LAYOUT = ROOT / "tuisee/tests/fixtures/fzf-checkpoint.kdl"
+PROJECT = Path(__file__).resolve().parents[1]
+ROOT = PROJECT.parent
+BIN = PROJECT / "target/debug/jing-sight"
+LAYOUT = PROJECT / "tests/fixtures/fzf-checkpoint.kdl"
 OUT = ROOT / "verification/live-checkpoint/current-line.json"
 CRITERIA = Path(__file__).with_name("current_line_criteria.py")
 SESSION = "tdrv-current-line-" + uuid.uuid4().hex[:10]

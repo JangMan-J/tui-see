@@ -1,8 +1,8 @@
 # Exact grid observation and verified navigation
 
 ```
-tuisee grid --session love --pane terminal_3 --json
-tuisee act-at --session love --pane terminal_3 --row 7 --col 7 --key Enter
+jing-sight grid --session love --pane terminal_3 --json
+jing-sight act-at --session love --pane terminal_3 --row 7 --col 7 --key Enter
 ```
 
 Coordinates are zero-based absolute terminal cells, not box-relative game coordinates.
@@ -29,7 +29,7 @@ Arrival receipts report `verified_arrival`; after an optional key, `stage` is
 `backend-dispatched` and its effect remains `unknown`. This is sampled feedback,
 not an atomic transaction with an independently updating application.
 
-MCP exposes the same operations as `tui_grid` and `tui_act_at`; parameters use
+MCP exposes the same operations as `grid` and `act_at`; parameters use
 underscores rather than CLI hyphens. MCP refusals have `isError: true` and
 structured content. Input still rejects self, exited, absent and zero-size panes.
 

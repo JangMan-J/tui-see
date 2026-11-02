@@ -42,7 +42,8 @@ fn path(s: &str, p: &str) -> Result<PathBuf, String> {
     let root = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() })))
-        .join("tuisee");
+        .join("jing")
+        .join("sight");
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     Ok(root.join(format!("guard-{}-{}.json", encode(s), encode(p))))
 }
@@ -312,7 +313,7 @@ mod tests {
     use super::*;
     #[test]
     fn atomic_receipt_and_disarm_preserve_steps() {
-        let dir = std::env::temp_dir().join(format!("tuisee-guard-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("jing-sight-guard-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let p = dir.join("receipt.json");
         let original =

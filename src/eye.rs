@@ -218,8 +218,11 @@ impl Drop for StateLock {
 }
 
 fn state_path(session: &str, pane: &str) -> Result<PathBuf, String> {
-    let root = std::env::var_os("XDG_RUNTIME_DIR").map(|p| PathBuf::from(p).join("tuisee"))
-        .unwrap_or_else(|| PathBuf::from(format!("/tmp/tuisee-{}", unsafe { libc::geteuid() })));
+    let root = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })))
+        .join("jing")
+        .join("sight");
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).map_err(|e| e.to_string())?;
     // Hex escaping is reversible and avoids both path traversal and key collisions.
     let key = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'_' { (b as char).to_string() } else { format!("~{b:02x}") }).collect::<String>();

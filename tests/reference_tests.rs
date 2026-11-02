@@ -1,13 +1,13 @@
 //! Detection boundary assertions: the spy observes real Engine::frame calls.
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use tuisee::screen::Screen;
-use tuisee::watch::engine::{Engine, Frame, Slots};
-use tuisee::watch::entrant::Entrant;
+use jing_sight::screen::Screen;
+use jing_sight::watch::engine::{Engine, Frame, Slots};
+use jing_sight::watch::entrant::Entrant;
 
 fn frame(seq: u64, ms: u64, text: &str) -> Frame {
     let screen = Screen::from_ansi_rows(text, 4, 1);
-    let json = tuisee::frames::frame(&screen, seq, ms * 1_000_000, None, false);
+    let json = jing_sight::frames::frame(&screen, seq, ms * 1_000_000, None, false);
     Frame { seq, t: ms * 1_000_000, screen, json }
 }
 fn engine(case: &str, detector: &str) -> Engine {

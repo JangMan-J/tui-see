@@ -137,16 +137,16 @@ pub struct FixtureSession {
 }
 
 impl FixtureSession {
-    /// The fixture gets `TUISEE_T0_NS` (`t0`, the caller's CLOCK_MONOTONIC zero) and, when given,
-    /// `TUISEE_ORACLE`, so an oracle it writes shares the frames' clock.
+    /// The fixture gets `JING_SIGHT_T0_NS` (`t0`, the caller's CLOCK_MONOTONIC zero) and, when given,
+    /// `JING_SIGHT_ORACLE`, so an oracle it writes shares the frames' clock.
     pub fn start(fixture: &[String], t0: u64, oracle: Option<&Path>) -> Result<FixtureSession, String> {
         let session = format!("tsw-{:08x}", t0 as u32 ^ std::process::id());
         let dir = std::env::temp_dir().join(&session);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let layout = dir.join("layout.kdl");
-        let mut args = vec![format!("TUISEE_T0_NS={t0}")];
+        let mut args = vec![format!("JING_SIGHT_T0_NS={t0}")];
         if let Some(o) = oracle {
-            args.push(format!("TUISEE_ORACLE={}", o.display()));
+            args.push(format!("JING_SIGHT_ORACLE={}", o.display()));
         }
         args.extend(fixture.iter().cloned());
         let quoted: Vec<String> = args.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
@@ -244,7 +244,7 @@ pub struct Record<'a> {
     pub duration: Duration,
     pub name: &'a str,
     pub note: &'a str,
-    /// Passed to the fixture as `TUISEE_ORACLE`.
+    /// Passed to the fixture as `JING_SIGHT_ORACLE`.
     pub oracle: Option<&'a Path>,
 }
 
@@ -255,7 +255,7 @@ pub fn record(out: &mut dyn Write, r: &Record) -> Result<usize, String> {
     let (cols, rows) = (fx.pane.cols, fx.pane.rows);
     let sub = Subscriber::start(Some(&fx.session), &fx.pane.id)?;
     let note = format!("{} · {cols}x{rows} pane {} in session {}; fixture {:?}", r.note, fx.pane.id, fx.session, r.fixture);
-    writeln!(out, "{}", header(r.name, cols, rows, "tuisee-record", note.trim_start_matches(" · "))).map_err(|e| e.to_string())?;
+    writeln!(out, "{}", header(r.name, cols, rows, "jing-sight-record", note.trim_start_matches(" · "))).map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + r.duration;
     let mut seq = 0u64;
     loop {

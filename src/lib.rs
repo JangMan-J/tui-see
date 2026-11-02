@@ -1,4 +1,4 @@
-//! tuisee: terminal UI vision for agents. Turns a terminal pane or screenshot into numbered,
+//! Jing Sight (`jing-sight`): terminal UI vision for agents. Turns a terminal pane or screenshot into numbered,
 //! addressable objects on a lettered grid, as text and as an overlay image.
 
 pub mod act_at;
