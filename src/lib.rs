@@ -14,6 +14,7 @@ pub mod interact;
 pub mod look;
 pub mod mcp;
 pub mod render;
+pub mod sandbox;
 pub mod screen;
 pub mod shapes;
 pub mod watch;

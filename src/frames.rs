@@ -1,14 +1,13 @@
-//! Frames files: the NDJSON recording format the watch harness and the entrant mock share
+//! Frames files: the NDJSON recording format the watch harness and the gauntlet share
 //! (entrant spec section 4.1 frames, with a header line and `reset` lines).
 //!
-//! Two producers live here: a converter from a saved `zellij subscribe --format json --ansi`
-//! stream (no timestamps, so frames are spaced by a fixed `dt`), and a recorder that runs a
-//! fixture in an owned background Zellij session and timestamps the live stream.
+//! The one producer is the recorder: it runs a program in an owned, throwaway Zellij session
+//! and timestamps the live `zellij subscribe` stream as it arrives.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -86,42 +85,6 @@ fn viewport(line: &str) -> Result<Option<Vec<String>>, String> {
     Ok(Some(rows.iter().map(|r| r.as_str().unwrap_or_default().to_string()).collect()))
 }
 
-pub struct Convert<'a> {
-    pub cols: usize,
-    /// Defaults to the row count of the first event.
-    pub rows: Option<usize>,
-    pub dt_ns: u64,
-    pub name: &'a str,
-    pub note: &'a str,
-}
-
-/// Convert a saved `zellij subscribe --format json --ansi` stream. Every `pane_update` becomes one
-/// frame at `seq × dt_ns`; the first is the prime frame.
-pub fn convert_zellij_jsonl(input: &Path, out: &mut dyn Write, c: &Convert) -> Result<usize, String> {
-    let file = std::fs::File::open(input).map_err(|e| format!("cannot read {}: {e}", input.display()))?;
-    let mut seq = 0u64;
-    let mut rows = c.rows;
-    for line in BufReader::new(file).lines() {
-        let line = line.map_err(|e| e.to_string())?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some(vp) = viewport(&line)? else { continue };
-        let n = *rows.get_or_insert(vp.len());
-        if seq == 0 {
-            let note = format!("{} · converted from {} with dt_ms={}", c.note, input.file_name().unwrap_or_default().to_string_lossy(), c.dt_ns / 1_000_000);
-            writeln!(out, "{}", header(c.name, c.cols, n, "zellij-subscribe", note.trim_start_matches(" · "))).map_err(|e| e.to_string())?;
-        }
-        let screen = Screen::from_ansi_rows(&vp.join("\n"), c.cols, n);
-        writeln!(out, "{}", frame(&screen, seq, seq * c.dt_ns, Some(&vp), true)).map_err(|e| e.to_string())?;
-        seq += 1;
-    }
-    if seq == 0 {
-        return Err("no pane_update events in input".into());
-    }
-    Ok(seq as usize)
-}
-
 pub fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: timespec is a plain C struct and CLOCK_MONOTONIC is always available on Linux.
@@ -129,66 +92,38 @@ pub fn monotonic_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// An owned background Zellij session whose only pane runs a fixture. Killed on drop.
+/// Pane size of a fixture session unless the caller picks one.
+pub const FIXTURE_SIZE: (u16, u16) = (100, 30);
+
+/// An owned throwaway Zellij session (real server, real client, private socket dir) whose only pane
+/// runs a fixture. Killed on drop.
 pub struct FixtureSession {
     pub session: String,
     pub pane: crate::zellij::Pane,
-    dir: std::path::PathBuf,
+    inner: crate::sandbox::Session,
 }
 
 impl FixtureSession {
     /// The fixture gets `JING_SIGHT_T0_NS` (`t0`, the caller's CLOCK_MONOTONIC zero) and, when given,
     /// `JING_SIGHT_ORACLE`, so an oracle it writes shares the frames' clock.
     pub fn start(fixture: &[String], t0: u64, oracle: Option<&Path>) -> Result<FixtureSession, String> {
-        let session = format!("tsw-{:08x}", t0 as u32 ^ std::process::id());
-        let dir = std::env::temp_dir().join(&session);
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let layout = dir.join("layout.kdl");
-        let mut args = vec![format!("JING_SIGHT_T0_NS={t0}")];
+        Self::start_sized(fixture, t0, oracle, FIXTURE_SIZE)
+    }
+
+    pub fn start_sized(fixture: &[String], t0: u64, oracle: Option<&Path>, (cols, rows): (u16, u16)) -> Result<FixtureSession, String> {
+        let mut spec = crate::sandbox::Spec::new(fixture.iter().cloned(), cols, rows);
+        spec.env.push(("JING_SIGHT_T0_NS".into(), t0.to_string()));
         if let Some(o) = oracle {
-            args.push(format!("JING_SIGHT_ORACLE={}", o.display()));
+            spec.env.push(("JING_SIGHT_ORACLE".into(), o.display().to_string()));
         }
-        args.extend(fixture.iter().cloned());
-        let quoted: Vec<String> = args.iter().map(|a| serde_json::to_string(a).unwrap()).collect();
-        std::fs::write(&layout, format!("layout {{\n    pane command=\"env\" {{\n        args {}\n    }}\n}}\n", quoted.join(" "))).map_err(|e| e.to_string())?;
-        let created = Command::new(crate::zellij::executable())
-            .args(["attach", "--create-background", &session, "options", "--default-layout"])
-            .arg(&layout)
-            .output()
-            .map_err(|e| format!("cannot run zellij: {e}"))?;
-        if !created.status.success() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(format!("zellij could not create session {session}: {}", String::from_utf8_lossy(&created.stderr).trim()));
-        }
-        // The session is created asynchronously; the pane shows up within a few hundred ms.
-        let mut pane = None;
-        for _ in 0..40 {
-            pane = crate::zellij::panes(Some(&session)).ok().and_then(|p| p.into_iter().find(|p| p.cols > 0 && p.rows > 0));
-            if pane.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let Some(pane) = pane else {
-            let fs = FixtureSession { session, pane: Default::default(), dir };
-            drop(fs);
-            return Err("fixture session has no pane after 2 s".into());
-        };
-        Ok(FixtureSession { session, pane, dir })
+        let inner = crate::sandbox::Session::start(&spec)?;
+        Ok(FixtureSession { session: inner.name.clone(), pane: inner.pane.clone(), inner })
     }
 
     /// Ask the fixture to quit (it may be writing an oracle); killing the session would only SIGHUP it.
     pub fn send_quit(&self) {
-        let _ = Command::new(crate::zellij::executable()).args(["--session", &self.session, "action", "write-chars", "--pane-id", &self.pane.id, "q"]).output();
+        let _ = self.inner.write_chars("q");
         std::thread::sleep(Duration::from_millis(300));
-    }
-}
-
-impl Drop for FixtureSession {
-    fn drop(&mut self) {
-        let _ = Command::new(crate::zellij::executable()).args(["kill-session", &self.session]).output();
-        let _ = Command::new(crate::zellij::executable()).args(["delete-session", "--force", &self.session]).output();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -201,7 +136,7 @@ pub struct Subscriber {
 
 impl Subscriber {
     pub fn start(session: Option<&str>, pane: &str) -> Result<Subscriber, String> {
-        let mut cmd = Command::new(crate::zellij::executable());
+        let mut cmd = crate::zellij::command();
         if let Some(s) = session {
             cmd.args(["--session", s]);
         }
@@ -239,8 +174,10 @@ impl Drop for Subscriber {
 }
 
 pub struct Record<'a> {
-    /// Fixture command line, run as the only pane of an owned background session.
+    /// Fixture command line, run as the only pane of an owned throwaway session.
     pub fixture: Vec<String>,
+    /// Pane size in cells; default [`FIXTURE_SIZE`].
+    pub size: Option<(u16, u16)>,
     pub duration: Duration,
     pub name: &'a str,
     pub note: &'a str,
@@ -251,7 +188,7 @@ pub struct Record<'a> {
 /// Run a fixture in an owned Zellij session and record its pane for `duration`.
 pub fn record(out: &mut dyn Write, r: &Record) -> Result<usize, String> {
     let t0 = monotonic_ns();
-    let fx = FixtureSession::start(&r.fixture, t0, r.oracle)?;
+    let fx = FixtureSession::start_sized(&r.fixture, t0, r.oracle, r.size.unwrap_or(FIXTURE_SIZE))?;
     let (cols, rows) = (fx.pane.cols, fx.pane.rows);
     let sub = Subscriber::start(Some(&fx.session), &fx.pane.id)?;
     let note = format!("{} · {cols}x{rows} pane {} in session {}; fixture {:?}", r.note, fx.pane.id, fx.session, r.fixture);

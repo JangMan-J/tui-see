@@ -172,13 +172,10 @@ enum Cmd {
     },
     /// Run the MCP server on stdio (pane observations, explicit input, and bounded waits).
     Mcp,
-    /// Write a frames file (NDJSON, entrant spec section 4.1) from a saved Zellij subscribe stream or a live fixture.
+    /// Record a frames file (NDJSON, entrant spec section 4.1) from a live fixture in a throwaway Zellij session.
     Frames {
-        /// Saved `zellij subscribe --format json --ansi` output; frames are spaced by --dt-ms.
-        #[arg(long, requires = "cols")]
-        from_zellij_jsonl: Option<PathBuf>,
-        /// Record live: run the fixture command given after `--` in an owned background Zellij session.
-        #[arg(long, conflicts_with = "from_zellij_jsonl")]
+        /// Run the fixture command given after `--` in an owned throwaway Zellij session and record its pane.
+        #[arg(long)]
         record: bool,
         /// Fixture command, after `--`.
         #[arg(last = true, requires = "record")]
@@ -189,15 +186,12 @@ enum Cmd {
         /// Recording length in milliseconds (with --record).
         #[arg(long, default_value_t = 4500)]
         duration_ms: u64,
-        /// Pane width; the jsonl does not carry it.
+        /// Pane width in cells (default 100).
         #[arg(long)]
-        cols: Option<usize>,
-        /// Pane height; default the row count of the first event.
+        cols: Option<u16>,
+        /// Pane height in cells (default 30).
         #[arg(long)]
-        rows: Option<usize>,
-        /// Synthetic spacing between converted frames.
-        #[arg(long, default_value_t = 80)]
-        dt_ms: u64,
+        rows: Option<u16>,
         /// Header name.
         #[arg(long, default_value = "recording")]
         name: String,
@@ -214,7 +208,7 @@ enum Cmd {
         pane: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        /// Instead of a pane: run this fixture command (after `--`) in an owned background session.
+        /// Instead of a pane: run this fixture command (after `--`) in an owned throwaway session.
         #[arg(last = true)]
         fixture: Vec<String>,
         /// Oracle path given to the fixture as JING_SIGHT_ORACLE.
@@ -356,14 +350,14 @@ fn run(cli: Cli) -> Result<(), String> {
             .build()
             .map_err(|e| e.to_string())?
             .block_on(jing_sight::mcp::serve()),
-        Cmd::Frames { from_zellij_jsonl, record, fixture, oracle, duration_ms, cols, rows, dt_ms, name, note, out } => {
+        Cmd::Frames { record, fixture, oracle, duration_ms, cols, rows, name, note, out } => {
+            if !record || fixture.is_empty() {
+                return Err("give --record -- CMD...".into());
+            }
+            let size = Some((cols.unwrap_or(frames::FIXTURE_SIZE.0), rows.unwrap_or(frames::FIXTURE_SIZE.1)));
             let file = std::fs::File::create(&out).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             let mut w = std::io::BufWriter::new(file);
-            let n = match (from_zellij_jsonl, record) {
-                (Some(input), false) => frames::convert_zellij_jsonl(&input, &mut w, &frames::Convert { cols: cols.unwrap_or(0), rows, dt_ns: dt_ms * 1_000_000, name: &name, note: &note })?,
-                (None, true) if !fixture.is_empty() => frames::record(&mut w, &frames::Record { fixture, duration: std::time::Duration::from_millis(duration_ms), name: &name, note: &note, oracle: oracle.as_deref() })?,
-                _ => return Err("give --from-zellij-jsonl IN --cols N, or --record -- CMD...".into()),
-            };
+            let n = frames::record(&mut w, &frames::Record { fixture, size, duration: std::time::Duration::from_millis(duration_ms), name: &name, note: &note, oracle: oracle.as_deref() })?;
             use std::io::Write as _;
             w.flush().map_err(|e| e.to_string())?;
             eprintln!("{n} frames -> {}", out.display());
