@@ -104,7 +104,9 @@ impl Session {
         let mut session = Session { name, pane: Pane::default(), dir, client, master };
         let until = Instant::now() + Duration::from_secs(8);
         while Instant::now() < until {
-            let found = zellij::panes(Some(&session.name)).ok().and_then(|p| p.into_iter().find(|p| p.cols > 0 && p.rows > 0));
+            let found = zellij::panes(Some(&session.name))
+                .ok()
+                .and_then(|p| p.into_iter().find(|p| !p.is_plugin && p.cols > 0 && p.rows > 0));
             if let Some(pane) = found {
                 session.pane = pane;
                 return Ok(session);

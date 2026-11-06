@@ -1,4 +1,4 @@
-//! Zellij CLI: list terminal panes, dump one pane's viewport with styling.
+//! Zellij CLI: list terminal and plugin panes, dump one pane's viewport with styling.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -9,7 +9,7 @@ use serde_json::Value;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Pane {
-    /// `terminal_<n>`
+    /// `terminal_<n>` or `plugin_<n>`
     pub id: String,
     pub title: String,
     pub cols: usize,
@@ -17,6 +17,9 @@ pub struct Pane {
     pub focused: bool,
     pub floating: bool,
     pub exited: bool,
+    pub is_plugin: bool,
+    pub is_suppressed: bool,
+    pub plugin_url: Option<String>,
     pub tab: String,
     /// (row, col) of the visible cursor.
     pub cursor: Option<(usize, usize)>,
@@ -129,44 +132,152 @@ pub(crate) fn zellij(session: Option<&str>, args: &[&str]) -> Result<String, Str
     String::from_utf8(out.stdout).map_err(|_| "zellij printed non-UTF-8 output".into())
 }
 
-pub fn panes(session: Option<&str>) -> Result<Vec<Pane>, String> {
-    let json = zellij(session, &["action", "list-panes", "--all", "--json"])?;
-    let list: Vec<Value> = serde_json::from_str(&json).map_err(|e| format!("unexpected list-panes output: {e}"))?;
-    let me = std::env::var("ZELLIJ_PANE_ID").ok().filter(|_| isolated().is_none()).filter(|_| session.is_none() || session == std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref());
+fn self_pane_id(session: Option<&str>) -> Option<String> {
+    std::env::var("ZELLIJ_PANE_ID")
+        .ok()
+        .filter(|_| isolated().is_none())
+        .filter(|_| session.is_none() || session == std::env::var("ZELLIJ_SESSION_NAME").ok().as_deref())
+}
+
+pub fn parse_panes(json: &str, me: Option<&str>) -> Result<Vec<Pane>, String> {
+    let list: Vec<Value> = serde_json::from_str(json).map_err(|e| format!("unexpected list-panes output: {e}"))?;
     let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
     let flag = |v: &Value, k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     Ok(list
         .iter()
-        .filter(|p| !flag(p, "is_plugin"))
         .map(|p| {
             let n = num(p, "id");
+            let is_plugin = flag(p, "is_plugin");
+            let is_suppressed = flag(p, "is_suppressed");
+            let id = if is_plugin { format!("plugin_{n}") } else { format!("terminal_{n}") };
             let cursor = p.get("cursor_coordinates_in_pane").and_then(Value::as_array).and_then(|a| {
                 Some((a.get(1)?.as_u64()? as usize, a.first()?.as_u64()? as usize)) // reported as [x, y]
             });
+            let n_str = n.to_string();
             Pane {
-                id: format!("terminal_{n}"),
+                id,
                 title: text(p, "title").unwrap_or_default(),
                 cols: num(p, "pane_content_columns"),
                 rows: num(p, "pane_content_rows"),
                 focused: flag(p, "is_focused"),
                 floating: flag(p, "is_floating"),
                 exited: flag(p, "exited"),
+                is_plugin,
+                is_suppressed,
+                plugin_url: text(p, "plugin_url"),
                 tab: text(p, "tab_name").unwrap_or_default(),
                 cursor,
                 command: text(p, "pane_command").or_else(|| text(p, "terminal_command")),
-                is_self: me.as_deref() == Some(&n.to_string()),
+                is_self: !is_plugin && me == Some(n_str.as_str()),
             }
         })
         .collect())
 }
 
-/// Accepts `terminal_3` or `3`.
+fn all_panes(session: Option<&str>) -> Result<Vec<Pane>, String> {
+    let json = zellij(session, &["action", "list-panes", "--all", "--json"])?;
+    let me = self_pane_id(session);
+    parse_panes(&json, me.as_deref())
+}
+
+pub fn panes(session: Option<&str>) -> Result<Vec<Pane>, String> {
+    Ok(all_panes(session)?.into_iter().filter(|p| !p.is_suppressed).collect())
+}
+
+pub fn find_pane(session: Option<&str>, pane: &str) -> Result<Pane, String> {
+    let id = normalize(pane);
+    if id.is_empty() || id == "terminal_" || id == "plugin_" {
+        return Err("pane is required".into());
+    }
+    let all = all_panes(session)?;
+    if let Some(p) = all.iter().find(|p| p.id == id) {
+        if p.is_suppressed {
+            return Err(format!("pane {id} is suppressed"));
+        }
+        return Ok(p.clone());
+    }
+    let visible: Vec<&str> = all.iter().filter(|p| !p.is_suppressed).map(|p| p.id.as_str()).collect();
+    if visible.is_empty() {
+        Err(format!("pane {id} not found (no visible panes)"))
+    } else {
+        Err(format!("pane {id} not found; visible panes: {}", visible.join(", ")))
+    }
+}
+
+/// Accepts `terminal_3`, `plugin_0`, or `3` (`terminal_3`).
 pub fn normalize(pane: &str) -> String {
     let p = pane.trim();
-    if p.chars().all(|c| c.is_ascii_digit()) { format!("terminal_{p}") } else { p.to_string() }
+    if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) { format!("terminal_{p}") } else { p.to_string() }
 }
 
 pub fn dump(session: Option<&str>, pane: &str) -> Result<String, String> {
-    zellij(session, &["action", "dump-screen", "--pane-id", pane, "--ansi"])
+    let id = normalize(pane);
+    let out = zellij(session, &["action", "dump-screen", "--pane-id", &id, "--ansi"])?;
+    if id.starts_with("plugin_") && out.trim() == "\x1b[m" {
+        find_pane(session, &id)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_preserves_prefixed_ids_and_coerces_digits_only() {
+        assert_eq!(normalize("3"), "terminal_3");
+        assert_eq!(normalize(" 0 "), "terminal_0");
+        assert_eq!(normalize("terminal_3"), "terminal_3");
+        assert_eq!(normalize("plugin_0"), "plugin_0");
+        assert_eq!(normalize(""), "");
+        assert_eq!(normalize("   "), "");
+    }
+
+    #[test]
+    fn parse_panes_distinguishes_terminal_and_plugin_ids_and_is_self() {
+        let raw = r#"[
+            {
+                "id": 0,
+                "is_plugin": true,
+                "is_suppressed": true,
+                "plugin_url": "file:/tmp/jing.wasm",
+                "title": "(.) - file:/tmp/jing.wasm",
+                "pane_content_columns": 58,
+                "pane_content_rows": 17,
+                "is_focused": false,
+                "is_floating": false,
+                "exited": false,
+                "tab_name": "Tab #1"
+            },
+            {
+                "id": 0,
+                "is_plugin": false,
+                "is_suppressed": false,
+                "plugin_url": null,
+                "title": "fish",
+                "pane_content_columns": 120,
+                "pane_content_rows": 38,
+                "is_focused": true,
+                "is_floating": false,
+                "exited": false,
+                "tab_name": "Tab #1",
+                "pane_command": "/usr/bin/fish",
+                "cursor_coordinates_in_pane": [2, 23]
+            }
+        ]"#;
+        let parsed = parse_panes(raw, Some("0")).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "plugin_0");
+        assert!(parsed[0].is_plugin);
+        assert!(parsed[0].is_suppressed);
+        assert_eq!(parsed[0].plugin_url.as_deref(), Some("file:/tmp/jing.wasm"));
+        assert!(!parsed[0].is_self);
+
+        assert_eq!(parsed[1].id, "terminal_0");
+        assert!(!parsed[1].is_plugin);
+        assert!(!parsed[1].is_suppressed);
+        assert!(parsed[1].is_self);
+        assert_eq!(parsed[1].cursor, Some((23, 2)));
+    }
 }

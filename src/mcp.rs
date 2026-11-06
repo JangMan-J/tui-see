@@ -247,7 +247,7 @@ impl Server {
     }
 
     #[tool(
-        description = "List the Zellij terminal panes you can read with look: id, size in cells, title, focus, tab, and which pane is your own.",
+        description = "List the Zellij panes (terminal and visible plugin) you can read with look: id, size in cells, title, focus, tab, and which pane is your own.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn panes(&self, Parameters(p): Parameters<PanesParams>) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -258,15 +258,16 @@ impl Server {
                 for p in &panes {
                     let mut flags = Vec::new();
                     if p.is_self { flags.push("this agent"); }
+                    if p.is_plugin { flags.push("plugin"); }
                     if p.focused { flags.push("focused"); }
                     if p.floating { flags.push("floating"); }
                     if p.exited { flags.push("exited"); }
                     let flags = if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(", ")) };
-                    let cmd = p.command.as_deref().map(|c| format!(" · {c}")).unwrap_or_default();
+                    let cmd = p.command.as_deref().or(p.plugin_url.as_deref()).map(|c| format!(" · {c}")).unwrap_or_default();
                     s.push_str(&format!("{}  {}x{}  {:?}  tab {:?}{flags}{cmd}\n", p.id, p.cols, p.rows, p.title, p.tab));
                 }
                 if panes.is_empty() {
-                    s.push_str("no terminal panes\n");
+                    s.push_str("no panes\n");
                 }
                 Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
             }

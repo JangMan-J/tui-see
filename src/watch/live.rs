@@ -36,9 +36,7 @@ pub fn watch(slots: Slots, opts: &LiveOptions, mut on_delivery: impl FnMut(&Deli
     let (session, pane) = match (&fixture, opts.pane) {
         (Some(fx), _) => (Some(fx.session.clone()), fx.pane.clone()),
         (None, Some(p)) => {
-            let id = zellij::normalize(p);
-            let panes = zellij::panes(opts.session)?;
-            let pane = panes.into_iter().find(|x| x.id == id).ok_or_else(|| format!("pane {id} not found"))?;
+            let pane = zellij::find_pane(opts.session, p)?;
             (opts.session.map(str::to_string), pane)
         }
         (None, None) => return Err("give a pane or a fixture".into()),

@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 use crate::{look, screen::{Screen, DEFAULT_BG}, shapes::{Kind, Zones}, zellij};
 
 pub fn observe(session: Option<&str>, pane: &str) -> Result<Value, String> {
-    let id = zellij::normalize(pane);
-    let p = zellij::panes(session)?.into_iter().find(|p| p.id == id).ok_or_else(|| format!("pane {id} not found"))?;
+    let p = zellij::find_pane(session, pane)?;
+    let id = p.id;
     if p.cols == 0 || p.rows == 0 { return Err(format!("pane {id} has no viewport")); }
     let session_key = session.map(str::to_owned).or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok()).ok_or("explicit session required outside Zellij")?;
     let path = state_path(&session_key, &id)?;

@@ -85,12 +85,8 @@ pub fn look(opts: &Options) -> Result<Look, String> {
     let mut viewport = None;
     let (source_line, cols, rows, objs, screen_img, cursor, hash) = match &opts.source {
         Source::Pane { session, pane } => {
-            let pane_id = zellij::normalize(pane);
-            let panes = zellij::panes(session.as_deref())?;
-            let Some(p) = panes.iter().find(|p| p.id == pane_id) else {
-                let ids: Vec<&str> = panes.iter().map(|p| p.id.as_str()).collect();
-                return Err(format!("pane {pane_id} not found; terminal panes: {}", ids.join(", ")));
-            };
+            let p = zellij::find_pane(session.as_deref(), pane)?;
+            let pane_id = p.id;
             if p.cols == 0 || p.rows == 0 {
                 return Err(format!("pane {pane_id} has no visible content area (it may be hidden or suppressed)"));
             }

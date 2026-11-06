@@ -141,10 +141,13 @@ enum Cmd {
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
     },
-    /// List Zellij terminal panes.
+    /// List visible Zellij panes (terminal and plugin).
     Panes {
         #[arg(long)]
         session: Option<String>,
+        /// Print JSON instead of the text list.
+        #[arg(long)]
+        json: bool,
     },
     /// Send one input action to an explicit live pane. A dispatch receipt is not proof of effect.
     Input {
@@ -328,10 +331,15 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{result}");
             if result["reason"].is_string() { Err("act-at refused; key not fired".into()) } else { Ok(()) }
         }
-        Cmd::Panes { session } => {
-            for p in zellij::panes(session.as_deref())? {
-                let me = if p.is_self { " [this process]" } else { "" };
-                println!("{}  {}x{}  {:?}  tab {:?}{me}", p.id, p.cols, p.rows, p.title, p.tab);
+        Cmd::Panes { session, json } => {
+            let panes = zellij::panes(session.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&panes).unwrap());
+            } else {
+                for p in panes {
+                    let me = if p.is_self { " [this process]" } else { "" };
+                    println!("{}  {}x{}  {:?}  tab {:?}{me}", p.id, p.cols, p.rows, p.title, p.tab);
+                }
             }
             Ok(())
         }
@@ -467,6 +475,16 @@ mod cli_tests {
                 assert!(session.is_none());
                 assert_eq!(min_delivery_ms, 200);
                 assert!(!keyframe && !json && out.is_none());
+            }
+            _ => panic!("wrong command"),
+        }
+    }
+    #[test]
+    fn panes_cli_json_flag() {
+        match Cli::try_parse_from(["jing-sight", "panes", "--json"]).unwrap().cmd {
+            Cmd::Panes { session, json } => {
+                assert!(session.is_none());
+                assert!(json);
             }
             _ => panic!("wrong command"),
         }

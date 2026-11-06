@@ -108,11 +108,10 @@ fn wait_value(pane: &str, session: Option<&str>, contains: &str, matched: bool, 
 
 pub(crate) fn target(session: Option<&str>, pane: &str) -> Result<zellij::Pane, String> {
     let id = zellij::normalize(pane);
-    if id == "terminal_" || pane.trim().is_empty() {
+    if id.is_empty() || id == "terminal_" || id == "plugin_" {
         return Err("pane is required".into());
     }
-    let panes = zellij::panes(session)?;
-    let pane = panes.into_iter().find(|p| p.id == id).ok_or_else(|| format!("pane {id} not found"))?;
+    let pane = zellij::find_pane(session, &id)?;
     if pane.exited {
         return Err(format!("pane {id} has exited"));
     }

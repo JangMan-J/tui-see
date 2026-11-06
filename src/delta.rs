@@ -145,12 +145,8 @@ pub fn ingest_from_eye(session: &str, pane: &str, screen: &Screen, at_ms: u64) -
 
 /// Observe a live Zellij pane and return a 5 Hz rate-limited delta or keyframe.
 pub fn observe_delta(opts: &DeltaOptions) -> Result<DeltaResult, String> {
-    let id = zellij::normalize(&opts.pane);
-    let panes = zellij::panes(opts.session.as_deref())?;
-    let Some(p) = panes.iter().find(|p| p.id == id) else {
-        let ids: Vec<&str> = panes.iter().map(|p| p.id.as_str()).collect();
-        return Err(format!("pane {id} not found; terminal panes: {}", ids.join(", ")));
-    };
+    let p = zellij::find_pane(opts.session.as_deref(), &opts.pane)?;
+    let id = p.id;
     if p.cols == 0 || p.rows == 0 {
         return Err(format!("pane {id} has no visible content area"));
     }
