@@ -367,34 +367,71 @@ fn describe_state(screen: &Screen, prev_screen: Option<&Screen>, prev: Option<&V
         }
         json!({"id":o.id,"rect":o.cells,"interior_rect":[r0+1,c0+1,r1.saturating_sub(1),c1.saturating_sub(1)],"interior_rows":rows,"interior_cells":cells})
     }).collect();
+    // Grid lookups replacing per-cell linear scans: a busy agent pane marks thousands of cells as
+    // chips (every non-default background cell), so scanning the chip/object/marker lists per cell
+    // is quadratic in screen size and dominated real --once looks on large panes.
+    let (rows, cols) = (screen.rows, screen.cols);
+    let mut chip_cell = vec![false; rows * cols];
+    for o in objs.iter().filter(|o| o.kind == Kind::Chip) {
+        for r in o.cells[0]..=o.cells[2].min(rows.saturating_sub(1)) {
+            for c in o.cells[1]..=o.cells[3].min(cols.saturating_sub(1)) {
+                chip_cell[r * cols + c] = true;
+            }
+        }
+    }
+    // Smallest box strictly enclosing each cell (first wins on ties, as min_by_key did).
+    let boxed: Vec<&crate::shapes::Obj> = objs.iter().filter(|o| o.kind == Kind::Box).collect();
+    let mut enclosing_idx = vec![usize::MAX; rows * cols];
+    let mut enclosing_area = vec![usize::MAX; rows * cols];
+    for (bi, b) in boxed.iter().enumerate() {
+        let [r0, c0, r1, c1] = b.cells;
+        let area = (r1 - r0) * (c1 - c0);
+        for r in (r0 + 1)..r1.min(rows) {
+            for c in (c0 + 1)..c1.min(cols) {
+                let i = r * cols + c;
+                if area < enclosing_area[i] {
+                    enclosing_area[i] = area;
+                    enclosing_idx[i] = bi;
+                }
+            }
+        }
+    }
     let mut chips = Vec::new();
-    for r in 0..screen.rows { for c in 0..screen.cols {
+    for r in 0..rows { for c in 0..cols {
         let cell = screen.at(r,c);
-        let detected_chip = objs.iter().any(|o| o.kind == Kind::Chip && r >= o.cells[0] && r <= o.cells[2] && c >= o.cells[1] && c <= o.cells[3]);
-        if cell.bg != DEFAULT_BG || detected_chip {
+        if cell.bg != DEFAULT_BG || chip_cell[r * cols + c] {
             chips.push(json!({"rect":[r,c,r,c],"glyph":if cell.ch.is_empty() {" "} else {&cell.ch},"fg":cell.fg,"bg":cell.bg}));
         }
     }}
     let mut markers = Vec::new();
-    for r in 0..screen.rows { for c in 0..screen.cols {
+    for r in 0..rows { for c in 0..cols {
         let cell = screen.at(r,c);
-        let enclosing = objs.iter().filter(|o| o.kind == Kind::Box && r > o.cells[0] && c > o.cells[1] && r < o.cells[2] && c < o.cells[3])
-            .min_by_key(|o| (o.cells[2]-o.cells[0]) * (o.cells[3]-o.cells[1]));
-        let is_chip = chips.iter().any(|v| v["rect"] == json!([r,c,r,c]));
-        if cell.width == 0 || (!is_chip && (enclosing.is_none() || cell.ch.trim().is_empty())) { continue; }
+        if cell.width == 0 { continue; }
+        let is_chip = chip_cell[r * cols + c];
+        let enc = enclosing_idx[r * cols + c];
+        if !is_chip && (enc == usize::MAX || cell.ch.trim().is_empty()) { continue; }
         let mut m = json!({"glyph":if cell.ch.is_empty() {" "} else {&cell.ch},"fg":cell.fg,"bg":cell.bg,"pos":[r,c],"prev_pos":null,"delta":null,"velocity":null,"velocity_age_ms":null,"velocity_step_dt_ms":null,"wall_dist":null,"state":"active","appearance_change":null});
-        if let Some(b) = enclosing {
-            let [r0,c0,r1,c1] = b.cells;
+        if enc != usize::MAX {
+            let [r0,c0,r1,c1] = boxed[enc].cells;
             m["wall_dist"] = json!({"up":r-r0-1,"down":r1-1-r,"left":c-c0-1,"right":c1-1-c,"along_delta":null,"along_velocity":null});
         }
         markers.push(m);
     }}
     let old = prev.and_then(|v| v["markers"].as_array()).cloned().unwrap_or_default();
     let mut next = prev.and_then(|v| v["next_marker_id"].as_u64()).unwrap_or(1);
-    // Global predicted-proximity pairs, one-to-one; appearance only breaks ties.
+    // Global predicted-proximity pairs, one-to-one; appearance only breaks ties. Only same-glyph
+    // candidates can pair, so group the previous markers by glyph instead of scanning them all
+    // per marker (thousands of markers made this quadratic per frame).
     let mut pairs = Vec::new();
-    for (i,m) in markers.iter().enumerate() { for (j,p) in old.iter().enumerate() {
-        if p["state"] != "occluded" && m["glyph"] == p["glyph"] {
+    let mut old_by_glyph: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (j, p) in old.iter().enumerate() {
+        if p["state"] != "occluded" {
+            old_by_glyph.entry(p["glyph"].as_str().unwrap_or("")).or_default().push(j);
+        }
+    }
+    for (i,m) in markers.iter().enumerate() {
+        for &j in old_by_glyph.get(m["glyph"].as_str().unwrap_or("")).map(Vec::as_slice).unwrap_or(&[]) {
+            let p = &old[j];
             let a = position(m); let b = position(p);
             let heading = if vector(&p["delta"]) != [0,0] { vector(&p["delta"]) } else { vector(&p["velocity"]) };
             let predicted = [b[0] as i64 + heading[0], b[1] as i64 + heading[1]];
@@ -402,7 +439,7 @@ fn describe_state(screen: &Screen, prev_screen: Option<&Screen>, prev: Option<&V
             let color_mismatch = u8::from(m["fg"] != p["fg"] || m["bg"] != p["bg"]);
             pairs.push((distance,color_mismatch,i,j));
         }
-    }}
+    }
     pairs.sort_unstable();
     let mut used = vec![false; old.len()];
     for (_,_,i,j) in pairs {
@@ -431,10 +468,26 @@ fn describe_state(screen: &Screen, prev_screen: Option<&Screen>, prev: Option<&V
         }
     }
     for m in &mut markers { if m.get("marker_id").is_none() { m["marker_id"] = json!(format!("m{next}")); next += 1; } }
+    // Position index for O(1) marker lookup (first marker at a position, as find returned).
+    let mut marker_at: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for (i, m) in markers.iter().enumerate() {
+        let p = position(m);
+        marker_at.entry((p[0], p[1])).or_insert(i);
+    }
     // Keep existing chip fields while exposing the same continuity contract there.
     for chip in &mut chips {
-        if let Some(m) = markers.iter().find(|m| m["pos"] == json!([chip["rect"][0],chip["rect"][1]])) {
+        let key = (chip["rect"][0].as_u64().unwrap_or(0) as usize, chip["rect"][1].as_u64().unwrap_or(0) as usize);
+        if let Some(&mi) = marker_at.get(&key) {
+            let m = &markers[mi];
             for key in ["marker_id","pos","prev_pos","delta","velocity","velocity_age_ms","velocity_step_dt_ms","wall_dist","state","appearance_change"] { chip[key] = m[key].clone(); }
+        }
+    }
+    // (position, glyph) index into the previous markers, for the occlusion retention lookup.
+    let mut prior_at: std::collections::HashMap<((usize, usize), &str), usize> = std::collections::HashMap::new();
+    for (j, m) in old.iter().enumerate() {
+        if m["state"] != "occluded" {
+            let p = position(m);
+            prior_at.entry(((p[0], p[1]), m["glyph"].as_str().unwrap_or(""))).or_insert(j);
         }
     }
     let mut occluded = Vec::new();
@@ -442,10 +495,10 @@ fn describe_state(screen: &Screen, prev_screen: Option<&Screen>, prev: Option<&V
         for r in 0..p.rows.min(screen.rows) { for c in 0..p.cols.min(screen.cols) {
             let before = p.at(r,c); let after = screen.at(r,c);
             if before.width != 0 && after.width != 0 && !before.ch.trim().is_empty() && !after.ch.trim().is_empty() && before.ch != after.ch {
-                let by = markers.iter().find(|m| position(m) == [r,c]);
-                let by_id = by.map(|m| m["marker_id"].clone()).unwrap_or(Value::Null);
+                let by_id = marker_at.get(&(r, c)).map(|&mi| markers[mi]["marker_id"].clone()).unwrap_or(Value::Null);
                 occluded.push(json!({"cell":[r,c],"prev_glyph":before.ch,"prev_fg":before.fg,"by_glyph":after.ch,"by_marker":by_id}));
-                if let Some(prior) = old.iter().find(|m| m["state"] != "occluded" && position(m) == [r,c] && m["glyph"] == before.ch) {
+                if let Some(&pi) = prior_at.get(&((r, c), before.ch.as_str())) {
+                    let prior = &old[pi];
                     let mut retained = prior.clone();
                     retained["state"] = json!("occluded");
                     retained["pos"] = json!([r,c]);
