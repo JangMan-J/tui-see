@@ -64,6 +64,7 @@ pub struct Facts {
     pub rows: usize,
     pub cols: usize,
     pub is_plugin: bool,
+    pub suppressed: bool,
     pub cursor: Option<(usize, usize)>,
 }
 
@@ -620,6 +621,7 @@ impl Tracker {
             "pane_facts": f.map(|f| json!({
                 "exited": f.exited, "exit_status": f.exit_status, "command": f.command, "title": f.title,
                 "tab": f.tab, "tab_active": f.tab_active, "rows": f.rows, "cols": f.cols, "is_plugin": f.is_plugin,
+                "suppressed": f.suppressed,
             })),
         })
     }
@@ -738,7 +740,9 @@ pub fn parse_facts(raw_panes: &str, raw_tabs: Option<&str>, pane: &str) -> Resul
     let id = zellij::normalize(pane);
     let panes = zellij::parse_panes(raw_panes, None)?;
     let values: Vec<Value> = serde_json::from_str(raw_panes).map_err(|e| e.to_string())?;
-    let Some(i) = panes.iter().position(|p| p.id == id && !p.is_suppressed) else { return Ok(None) };
+    // A suppressed pane (e.g. collapsed in a stack) still exists and dump-screen works on it;
+    // `gone` only when the pane id is absent from the list-panes output.
+    let Some(i) = panes.iter().position(|p| p.id == id) else { return Ok(None) };
     let (p, v) = (&panes[i], &values[i]);
     let tab_id = v.get("tab_id").and_then(Value::as_u64);
     let tab_active = raw_tabs
@@ -755,6 +759,7 @@ pub fn parse_facts(raw_panes: &str, raw_tabs: Option<&str>, pane: &str) -> Resul
         rows: p.rows,
         cols: p.cols,
         is_plugin: p.is_plugin,
+        suppressed: p.is_suppressed,
         cursor: p.cursor,
     }))
 }
@@ -1405,13 +1410,17 @@ Progress: {pct}
 
     #[test]
     fn facts_parse_tab_activity_exit_status_and_missing_pane() {
-        let panes = r#"[{"id":5,"is_plugin":false,"is_suppressed":false,"title":"x","exited":true,"exit_status":3,"pane_content_columns":80,"pane_content_rows":20,"cursor_coordinates_in_pane":[2,7],"terminal_command":"pi","tab_id":4,"tab_name":"dir:x"}]"#;
+        let panes = r#"[{"id":5,"is_plugin":false,"is_suppressed":false,"title":"x","exited":true,"exit_status":3,"pane_content_columns":80,"pane_content_rows":20,"cursor_coordinates_in_pane":[2,7],"terminal_command":"pi","tab_id":4,"tab_name":"dir:x"},
+                          {"id":6,"is_plugin":false,"is_suppressed":true,"title":"stacked","exited":false,"pane_content_columns":80,"pane_content_rows":20,"cursor_coordinates_in_pane":[0,0],"terminal_command":"sh","tab_id":4,"tab_name":"dir:x"}]"#;
         let tabs = r#"[{"tab_id":3,"active":true},{"tab_id":4,"active":false}]"#;
         let f = parse_facts(panes, Some(tabs), "terminal_5").unwrap().unwrap();
-        assert!(f.exited && !f.tab_active);
+        assert!(f.exited && !f.tab_active && !f.suppressed);
         assert_eq!(f.exit_status, Some(3));
         assert_eq!(f.cursor, Some((7, 2)));
-        assert!(parse_facts(panes, Some(tabs), "terminal_6").unwrap().is_none());
+        // A suppressed pane (collapsed in a stack) is still found, marked suppressed, not gone.
+        let s = parse_facts(panes, Some(tabs), "terminal_6").unwrap().unwrap();
+        assert!(s.suppressed && !s.exited);
+        assert!(parse_facts(panes, Some(tabs), "terminal_7").unwrap().is_none());
         let active = parse_facts(panes, Some(r#"[{"tab_id":4,"active":true}]"#), "5").unwrap().unwrap();
         assert!(active.tab_active);
     }
