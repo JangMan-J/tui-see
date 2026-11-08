@@ -1,5 +1,7 @@
 //! Native Rust slot presets inspired by the winning contest algorithms:
 //! - `separate=recurrence`: per-cell recurrence/spinner filtering (`n=3`, `window_ms=2000`)
+//! - `separate=looping`: word-expanded, predecessor-keyed change-set loops (default; keeps counter values)
+//! - `decide=adaptive`: burst-adaptive quiet/cap windows (default)
 //! - `decide=quiet`: quiet-window settlement with 200 ms rate floor (5 Hz ceiling) and 5 s cap
 //! - `refresh=cadence`: periodic / count / density (>50%) keyframe refresh
 //! - `compose=objects`: object-aware composition with cell-based coverage repair
@@ -157,6 +159,347 @@ impl RecurrenceState {
             }));
         }
         (significant, animations)
+    }
+}
+
+
+/// Style tuple used for comparing effective styles.
+type StyleKey = ([u8; 3], [u8; 3], bool, bool, bool);
+
+fn style_key(c: &Cell) -> StyleKey {
+    ([c.fg.0, c.fg.1, c.fg.2], [c.bg.0, c.bg.1, c.bg.2], c.bold, c.dim, c.underline)
+}
+
+/// A blank cell (not the right half of a wide character).
+fn is_space(c: &Cell) -> bool {
+    c.ch == " " || (c.ch.is_empty() && c.width != 0)
+}
+
+fn glyph_of(c: &Cell) -> String {
+    if is_space(c) { " ".to_string() } else { c.ch.clone() }
+}
+
+type Part = (usize, usize, usize, Vec<String>, Vec<StyleKey>);
+type ChangeSet = std::rc::Rc<BTreeSet<Part>>;
+type LoopKey = (BTreeSet<Option<ChangeSet>>, ChangeSet);
+
+/// Group sorted cells into per-row runs of adjacent columns.
+pub fn row_runs<'a>(cells: impl IntoIterator<Item = &'a (usize, usize)>) -> Vec<Rect> {
+    let mut sorted: Vec<(usize, usize)> = cells.into_iter().copied().collect();
+    sorted.sort_unstable();
+    let mut out: Vec<Rect> = Vec::new();
+    for (r, c) in sorted {
+        match out.last_mut() {
+            Some(l) if l[0] == r && l[3] + 1 == c => l[3] = c,
+            Some(l) if l[0] == r && l[3] == c => {}
+            _ => out.push([r, c, r, c]),
+        }
+    }
+    out
+}
+
+/// Built-in `separate=looping` (port of entrants/separate/looping): changed cells are grouped into
+/// word-expanded, 8-adjacent regions; a region is suppressed when its (predecessor change sets,
+/// change set) key was already produced inside `window_ms`. A counter that shows new values stays
+/// significant; a spinner or clock that repeats the same change sets is suppressed.
+#[derive(Clone, Debug)]
+pub struct LoopingState {
+    pub window_ns: u64,
+    history: VecDeque<(u64, Vec<LoopKey>)>,
+    seen: BTreeMap<LoopKey, u64>,
+    looping: HashMap<(usize, usize), (u64, u64)>,
+    change_t: HashMap<(usize, usize), VecDeque<u64>>,
+    last_key: HashMap<(usize, usize), ChangeSet>,
+}
+
+impl LoopingState {
+    pub fn from_params(params: &Map<String, Value>) -> Self {
+        let window_ms = params.get("window_ms").and_then(Value::as_u64).unwrap_or(2000).max(1);
+        Self { window_ns: window_ms * 1_000_000, history: VecDeque::new(), seen: BTreeMap::new(), looping: HashMap::new(), change_t: HashMap::new(), last_key: HashMap::new() }
+    }
+
+    pub fn reset(&mut self) {
+        self.history.clear();
+        self.seen.clear();
+        self.looping.clear();
+        self.change_t.clear();
+        self.last_key.clear();
+    }
+
+    fn prune(&mut self, t: u64) {
+        let lo = t.saturating_sub(self.window_ns);
+        while self.history.front().is_some_and(|(ht, _)| *ht < lo) {
+            let (old_t, keys) = self.history.pop_front().unwrap();
+            for k in keys {
+                if self.seen.get(&k) == Some(&old_t) {
+                    self.seen.remove(&k);
+                }
+            }
+        }
+        self.looping.retain(|_, (_, last)| *last >= lo);
+        self.change_t.retain(|_, q| q.back().is_some_and(|b| *b >= lo));
+    }
+
+    pub fn separate(&mut self, t: u64, screen: &Screen, changed: &BTreeSet<(usize, usize)>) -> (BTreeSet<(usize, usize)>, Vec<Value>) {
+        self.prune(t);
+        let cols = screen.cols;
+        let mut changed_cols: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for &(r, c) in changed {
+            if r < screen.rows && c < cols {
+                changed_cols.entry(r).or_default().insert(c);
+            }
+        }
+
+        // Segments: per row, changed cells joined by horizontal adjacency or a shared word.
+        struct Seg { row: usize, members: Vec<usize>, hi: usize, lo: usize }
+        let mut segs: Vec<Seg> = Vec::new();
+        let mut row_index: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
+        for (&r, cs) in &changed_cols {
+            let index = row_index.entry(r).or_default();
+            let mut cur: Option<usize> = None;
+            for &c in cs {
+                let (a, b) = if is_space(screen.at(r, c)) {
+                    (c, c)
+                } else {
+                    let mut a = c;
+                    while a > 0 && !is_space(screen.at(r, a - 1)) { a -= 1; }
+                    let mut b = c;
+                    while b + 1 < cols && !is_space(screen.at(r, b + 1)) { b += 1; }
+                    (a, b)
+                };
+                match cur {
+                    Some(i) if c <= segs[i].hi || c == *segs[i].members.last().unwrap() + 1 => {
+                        segs[i].members.push(c);
+                        segs[i].hi = segs[i].hi.max(b);
+                    }
+                    _ => {
+                        segs.push(Seg { row: r, members: vec![c], lo: a, hi: b });
+                        cur = Some(segs.len() - 1);
+                    }
+                }
+                index.insert(c, cur.unwrap());
+            }
+        }
+
+        // Regions: segments joined when member cells on adjacent rows are 8-adjacent.
+        let mut parent: Vec<usize> = (0..segs.len()).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for (i, seg) in segs.iter().enumerate() {
+            let r = seg.row;
+            if r == 0 { continue; }
+            let Some(above) = row_index.get(&(r - 1)) else { continue };
+            for &c in &seg.members {
+                for cc in [c.wrapping_sub(1), c, c + 1] {
+                    if let Some(&j) = above.get(&cc) {
+                        let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                        if a != b {
+                            parent[a.max(b)] = a.min(b);
+                        }
+                    }
+                }
+            }
+        }
+        let mut regions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in 0..segs.len() {
+            let root = find(&mut parent, i);
+            regions.entry(root).or_default().push(i);
+        }
+
+        let mut significant: Vec<(usize, usize)> = Vec::new();
+        let mut suppressed: Vec<(usize, usize)> = Vec::new();
+        let mut keys: Vec<LoopKey> = Vec::new();
+        let mut cell_sets: Vec<(Vec<(usize, usize)>, ChangeSet)> = Vec::new();
+        for ids in regions.values() {
+            let mut runs: Vec<[usize; 3]> = Vec::new();
+            for &i in ids {
+                let s = &segs[i];
+                match runs.last_mut() {
+                    Some(l) if l[0] == s.row && l[2] + 1 == s.lo => l[2] = s.hi,
+                    _ => runs.push([s.row, s.lo, s.hi]),
+                }
+            }
+            let parts: BTreeSet<Part> = runs
+                .iter()
+                .map(|&[r, lo, hi]| {
+                    let cells: Vec<&Cell> = (lo..=hi).map(|c| screen.at(r, c)).collect();
+                    (r, lo, hi, cells.iter().map(|c| glyph_of(c)).collect(), cells.iter().map(|c| style_key(c)).collect())
+                })
+                .collect();
+            let cset: ChangeSet = std::rc::Rc::new(parts);
+            let members: Vec<(usize, usize)> = ids.iter().flat_map(|&i| { let sg = &segs[i]; sg.members.iter().map(move |&c| (sg.row, c)) }).collect();
+            let preds: BTreeSet<Option<ChangeSet>> = members.iter().map(|m| self.last_key.get(m).cloned()).collect();
+            let key: LoopKey = (preds, cset.clone());
+            if self.seen.contains_key(&key) {
+                suppressed.extend(&members);
+            } else {
+                significant.extend(&members);
+            }
+            keys.push(key);
+            cell_sets.push((members, cset));
+        }
+        for (members, cset) in cell_sets {
+            for m in members {
+                self.last_key.insert(m, cset.clone());
+            }
+        }
+        for k in &keys {
+            self.seen.insert(k.clone(), t);
+        }
+        self.history.push_back((t, keys));
+
+        let lo_t = t.saturating_sub(self.window_ns);
+        for (&r, cs) in &changed_cols {
+            for &c in cs {
+                let q = self.change_t.entry((r, c)).or_default();
+                q.push_back(t);
+                while q.front().is_some_and(|f| *f < lo_t) {
+                    q.pop_front();
+                }
+            }
+        }
+        for cell in &significant {
+            self.looping.remove(cell);
+        }
+        for cell in &suppressed {
+            self.looping.entry(*cell).and_modify(|e| e.1 = t).or_insert((t, t));
+        }
+
+        let mut animations = Vec::new();
+        let loop_cells: Vec<(usize, usize)> = self.looping.keys().copied().collect();
+        for run in row_runs(&loop_cells) {
+            let [r, c0, _, c1] = run;
+            let mut since = u64::MAX;
+            let mut times: BTreeSet<u64> = BTreeSet::new();
+            for c in c0..=c1 {
+                if let Some(e) = self.looping.get(&(r, c)) {
+                    since = since.min(e.0);
+                }
+                if let Some(q) = self.change_t.get(&(r, c)) {
+                    times.extend(q.iter().filter(|u| **u >= lo_t));
+                }
+            }
+            let rate = if times.len() >= 2 && times.last() > times.first() {
+                let span = (times.last().unwrap() - times.first().unwrap()) as f64;
+                Some(((times.len() - 1) as f64 * 1e9 / span * 1000.0).round() / 1000.0)
+            } else {
+                None
+            };
+            animations.push(json!({"rect": run, "rate_hz": rate, "since_t": since}));
+        }
+        let sig_set: BTreeSet<(usize, usize)> = significant.into_iter().collect();
+        (sig_set, animations)
+    }
+}
+
+/// Inputs for `decide=adaptive`.
+pub struct AdaptiveInput<'a> {
+    pub t: u64,
+    pub baseline_t: u64,
+    pub deliveries: usize,
+    pub min_delivery_ms: u64,
+    pub pending_cells: usize,
+    pub pending_transients: usize,
+    pub first_t: Option<u64>,
+    pub last_t: Option<u64>,
+    pub recent_frames: &'a VecDeque<u64>,
+    pub animations: &'a [Value],
+    pub animations_changed: bool,
+}
+
+/// Ceiling on the effective cap window: stays inside the harness's 5 s cap with 500 ms to spare.
+const ADAPTIVE_CAP_CEILING_NS: i64 = 4_500_000_000;
+
+/// Built-in `decide=adaptive` (port of entrants/decide/adaptive): quiet/cap windows double for each
+/// consecutive frame interval shorter than `fast_ms`; only an animation that LEFT the list counts as
+/// deliverable activity.
+#[derive(Clone, Debug, Default)]
+pub struct AdaptiveState {
+    epoch: Option<(u64, usize)>,
+    prev_anims: Option<BTreeSet<Vec<i64>>>,
+    anim_first_t: Option<i64>,
+    anim_last_t: Option<i64>,
+}
+
+impl AdaptiveState {
+    pub fn reset(&mut self) {
+        self.epoch = None;
+        self.anim_first_t = None;
+        self.anim_last_t = None;
+    }
+
+    pub fn decide(&mut self, params: &Map<String, Value>, i: &AdaptiveInput) -> Value {
+        const MS: i64 = 1_000_000;
+        let p = |k: &str| params.get(k).and_then(Value::as_i64);
+        let quiet_ns = p("quiet_ms").unwrap_or(200).clamp(0, 5_000) * MS;
+        let cap_ns = p("cap_ms").unwrap_or(1_000).clamp(10, 5_000) * MS;
+        let fast_ns = p("fast_ms").unwrap_or(50).clamp(1, 1_000) * MS;
+        let floor_ns = i.min_delivery_ms as i64 * MS;
+        let t = i.t as i64;
+        let baseline_t = i.baseline_t as i64;
+        let windows = |n: u32| (quiet_ns.saturating_mul(1i64 << n), cap_ns.saturating_mul(1i64 << n).min(ADAPTIVE_CAP_CEILING_NS));
+        let hold = |w: i64| json!({"type": "hold", "wake_t": w});
+
+        let anims: BTreeSet<Vec<i64>> = i
+            .animations
+            .iter()
+            .filter_map(|a| a.get("rect")?.as_array().map(|r| r.iter().filter_map(Value::as_i64).collect()))
+            .collect();
+        let epoch = (i.baseline_t, i.deliveries);
+        if self.epoch != Some(epoch) {
+            self.epoch = Some(epoch);
+            self.anim_first_t = None;
+            self.anim_last_t = None;
+        }
+        if i.animations_changed {
+            let stopped = self.prev_anims.as_ref().is_some_and(|p| p.iter().any(|r| !anims.contains(r)));
+            if stopped {
+                self.anim_first_t.get_or_insert(t);
+                self.anim_last_t = Some(t);
+            }
+        } else {
+            self.anim_first_t = None;
+            self.anim_last_t = None;
+        }
+        self.prev_anims = Some(anims);
+
+        if !(i.pending_cells > 0 || i.pending_transients > 0 || self.anim_first_t.is_some()) {
+            return json!({"type": "hold", "wake_t": null});
+        }
+        let start = [i.first_t.map(|v| v as i64), self.anim_first_t].into_iter().flatten().min().unwrap_or(t);
+        let last = [i.last_t.map(|v| v as i64), self.anim_last_t].into_iter().flatten().max().unwrap_or(t);
+
+        let frames: Vec<i64> = i.recent_frames.iter().map(|v| *v as i64).collect();
+        let last_frame = frames.last().copied();
+        let n: u32 = match last_frame {
+            None => 0,
+            Some(lf) if t - lf >= fast_ns => 0,
+            Some(_) => (frames.windows(2).rev().take_while(|w| w[1] - w[0] < fast_ns).count() as u32).min(32),
+        };
+        let (quiet, cap) = windows(n);
+        let quiet_hit = t - last >= quiet;
+        let cap_hit = t - start >= cap;
+        let floor = baseline_t.saturating_add(floor_ns);
+        if quiet_hit || cap_hit {
+            if t < floor {
+                return hold(floor.max(t + 1));
+            }
+            let scale = if n > 0 { format!(", x{} (frames <{} ms apart)", 1u64 << n.min(62), fast_ns / MS) } else { String::new() };
+            let reason = if quiet_hit { format!("quiet {} ms{}", quiet / MS, scale) } else { format!("cap {} ms{}", cap / MS, scale) };
+            return json!({"type": "deliver", "settled": quiet_hit, "reason": reason});
+        }
+        let deadline = |(q, c): (i64, i64)| last.saturating_add(q).min(start.saturating_add(c));
+        let mut next = deadline((quiet, cap));
+        if n > 0 {
+            let slow = last_frame.unwrap_or(t).saturating_add(fast_ns);
+            next = next.min(slow.max(deadline(windows(0))));
+        }
+        hold(next.max(floor).max(t + 1))
     }
 }
 

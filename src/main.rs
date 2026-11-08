@@ -43,9 +43,12 @@ enum Cmd {
         /// Print JSON instead of the text list.
         #[arg(long)]
         json: bool,
-        /// Also copy the overlay PNG here.
+        /// Also copy the overlay PNG here (implies --overlay).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Render the overlay PNG and write it under the runtime dir; without it no file is written.
+        #[arg(long)]
+        overlay: bool,
     },
     /// Stateful box interiors, marker IDs/motion/wall distances and cell overwrites.
     Grid {
@@ -73,9 +76,12 @@ enum Cmd {
         /// Print JSON instead of the text summary.
         #[arg(long)]
         json: bool,
-        /// Also copy the delta/keyframe PNG here (when image_bytes > 0).
+        /// Also copy the delta/keyframe PNG here (when image_bytes > 0; implies --overlay).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Write the delta/keyframe PNG under the runtime dir and report its path; without it no file is written.
+        #[arg(long)]
+        overlay: bool,
     },
     /// Opt-in bounded axis steering with logged wall/avoid guards.
     Steer {
@@ -276,13 +282,13 @@ enum Cmd {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.cmd {
-        Cmd::Look { pane, session, image, cols, rows, viewport, zones, max_objects, json, out } => {
+        Cmd::Look { pane, session, image, cols, rows, viewport, zones, max_objects, json, out, overlay } => {
             let source = match (pane, image) {
                 (Some(pane), None) => Source::Pane { session, pane },
                 (None, Some(path)) => Source::Image { path, cols: cols.unwrap_or(0), rows: rows.unwrap_or(0), viewport },
                 _ => return Err("give --pane, or --image with --cols and --rows".into()),
             };
-            let l = look::look(&Options { source, zones: look::parse_zones(&zones)?, max_objects })?;
+            let l = look::look(&Options { source, zones: look::parse_zones(&zones)?, max_objects, overlay: overlay || out.is_some() })?;
             if let Some(out) = out {
                 std::fs::write(&out, &l.png).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             }
@@ -297,12 +303,13 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&jing_sight::eye::observe(session.as_deref(), &pane)?).unwrap());
             Ok(())
         }
-        Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out } => {
+        Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out, overlay } => {
             let d = jing_sight::delta::observe_delta(&jing_sight::delta::DeltaOptions {
                 session,
                 pane,
                 min_delivery_ms,
                 force_keyframe: keyframe,
+                overlay: overlay || out.is_some(),
             })?;
             if let Some(out) = out {
                 if !d.png.is_empty() {
@@ -470,7 +477,8 @@ mod cli_tests {
     #[test]
     fn delta_cli_defaults() {
         match Cli::try_parse_from(["jing-sight", "delta", "--pane", "terminal_3"]).unwrap().cmd {
-            Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out } => {
+            Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out, overlay } => {
+                assert!(!overlay);
                 assert_eq!(pane, "terminal_3");
                 assert!(session.is_none());
                 assert_eq!(min_delivery_ms, 200);

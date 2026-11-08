@@ -12,7 +12,7 @@ pub struct ComboPart {
     pub params: Vec<(String, String)>,
 }
 
-pub const PRESET_COMBO: &str = "detect=exact separate=recurrence decide=quiet refresh=cadence compose=objects rank=state-priority";
+pub const PRESET_COMBO: &str = "detect=exact separate=looping decide=adaptive refresh=cadence compose=objects rank=state-priority";
 
 pub fn parse(spec: &str) -> Result<Vec<ComboPart>, String> {
     let expanded = match spec.trim() {

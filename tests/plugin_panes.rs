@@ -298,6 +298,7 @@ fn plugin_panes_suppressed_and_visible_lifecycle() {
             source: look::Source::Pane { session: Some(sess_name.clone()), pane: "plugin_0".into() },
             zones: look::DEFAULT_ZONES,
             max_objects: look::DEFAULT_MAX_OBJECTS,
+            overlay: false,
         })
         .err()
         .expect("expected look::look Err on suppressed plugin_0")
@@ -309,6 +310,7 @@ fn plugin_panes_suppressed_and_visible_lifecycle() {
             pane: "plugin_0".into(),
             min_delivery_ms: 200,
             force_keyframe: false,
+            overlay: false,
         })
         .unwrap_err()
         .contains("suppressed")

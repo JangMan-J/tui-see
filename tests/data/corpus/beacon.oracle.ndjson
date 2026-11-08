@@ -1,0 +1,6 @@
+{"id": "spinner", "kind": "noise", "at_t": 0, "end_t": null, "rect": [1, 14, 1, 14]}
+{"id": "status-rdy", "kind": "change", "at_t": 1000000000, "rect": [1, 9, 1, 11], "text": "RDY", "style": null}
+{"id": "flash", "kind": "transient", "at_t": 1500000000, "end_t": 1540000000, "rect": [4, 8, 4, 11], "text": "K7Q2"}
+{"id": "kestrel-yellow", "kind": "change", "at_t": 2000000000, "rect": [1, 0, 1, 6], "text": null, "style": {"fg": "#cdcd00"}}
+{"id": "log-line", "kind": "change", "at_t": 3000000000, "rect": [7, 0, 7, 8], "text": "export ok", "style": null}
+{"id": "idle", "kind": "idle", "at_t": 3300000000, "end_t": 4480000000}

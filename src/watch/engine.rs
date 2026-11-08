@@ -12,7 +12,7 @@ use crate::eye::{SubWindowTracker, VelocityChange};
 use crate::screen::{Cell, Screen};
 use crate::watch::entrant::{keyframe_budget, Entrant, Limits};
 use crate::watch::null;
-use crate::watch::presets::{self, RecurrenceState};
+use crate::watch::presets::{self, AdaptiveState, LoopingState, RecurrenceState};
 
 pub const CAP_NS: u64 = 5_000_000_000;
 pub const MAX_TRANSIENTS: usize = 256;
@@ -162,8 +162,8 @@ impl Slots {
     pub fn preset() -> Slots {
         Slots {
             detect: Entrant::builtin("detect", "exact").unwrap(),
-            separate: Entrant::builtin("separate", "recurrence").unwrap(),
-            decide: Entrant::builtin("decide", "quiet").unwrap(),
+            separate: Entrant::builtin("separate", "looping").unwrap(),
+            decide: Entrant::builtin("decide", "adaptive").unwrap(),
             refresh: Entrant::builtin("refresh", "cadence").unwrap(),
             compose: Entrant::builtin("compose", "objects").unwrap(),
             rank: Entrant::builtin("rank", "state-priority").unwrap(),
@@ -217,12 +217,15 @@ pub struct Engine {
     pub cap_violations: Vec<(u64, u64)>,
     pub last_seq: u64,
     recurrence_state: RecurrenceState,
+    looping_state: LoopingState,
+    adaptive_state: AdaptiveState,
     subwindow: Option<SubWindowTracker>,
 }
 
 impl Engine {
     pub fn new(slots: Slots, pane: &str, theme: Value, seed: u64, mode: &str, cols: usize, rows: usize) -> Engine {
         let recurrence_state = RecurrenceState::from_params(&slots.separate.params);
+        let looping_state = LoopingState::from_params(&slots.separate.params);
         Engine {
             slots,
             limits: Limits::for_grid(cols, rows),
@@ -255,6 +258,8 @@ impl Engine {
             cap_violations: Vec::new(),
             last_seq: 0,
             recurrence_state,
+            looping_state,
+            adaptive_state: AdaptiveState::default(),
             subwindow: None,
         }
     }
@@ -298,6 +303,8 @@ impl Engine {
         self.animations.clear();
         self.anim_rects.clear();
         self.recurrence_state.reset();
+        self.looping_state.reset();
+        self.adaptive_state.reset();
         self.subwindow = None;
     }
 
@@ -408,12 +415,13 @@ impl Engine {
     }
 
     fn detect(&mut self, frame: &Frame) -> Vec<(Rect, String)> {
+        // C-W1: dispatch the built-in before building any request or scanning for identity.
+        if self.slots.detect.builtin.as_deref() == Some("exact") {
+            return exact_detect(self.cur.as_ref().map(|p| &p.screen), &frame.screen);
+        }
         let e = &mut self.slots.detect;
         let req = json!({"type": "detect", "frame": frame.view(&e.inputs)});
         let identical = self.cur.as_ref().is_some_and(|p| p.screen.rows == frame.screen.rows && p.screen.cols == frame.screen.cols && p.screen.cells.iter().zip(&frame.screen.cells).all(|(a, b)| sig(a) == sig(b)));
-        if e.builtin.as_deref() == Some("exact") {
-            return exact_detect(self.cur.as_ref().map(|p| &p.screen), &frame.screen);
-        }
         let null = || if identical { Vec::new() } else { vec![([0, 0, frame.screen.rows - 1, frame.screen.cols - 1], "unknown".to_string())] };
         let Some(resp) = e.call(&req, self.limits.call_ms) else { return null() };
         if resp["type"] != "changes" || resp.get("seq").and_then(Value::as_u64) != Some(frame.seq) {
@@ -453,6 +461,9 @@ impl Engine {
         let e = &mut self.slots.separate;
         if e.builtin.as_deref() == Some("recurrence") {
             return self.recurrence_state.separate(frame.t, &frame.screen, &changed);
+        }
+        if e.builtin.as_deref() == Some("looping") {
+            return self.looping_state.separate(frame.t, &frame.screen, &changed);
         }
         let change_json: Vec<Value> = changes.iter().map(|(r, k)| json!({"rect": r, "kind": k, "mag": null})).collect();
         let req = json!({"type": "separate", "frame": frame.view(&e.inputs), "changes": change_json});
@@ -585,6 +596,20 @@ impl Engine {
         }
         let resp = if e.builtin.as_deref() == Some("quiet") {
             presets::decide_quiet(&e.params, t, self.baseline_t, self.limits.min_delivery_ms, pend.cells, pend.transients, pend.first_t, pend.last_t, animations_changed)
+        } else if e.builtin.as_deref() == Some("adaptive") {
+            self.adaptive_state.decide(&e.params, &presets::AdaptiveInput {
+                t,
+                baseline_t: self.baseline_t,
+                deliveries: self.deliveries.len(),
+                min_delivery_ms: self.limits.min_delivery_ms,
+                pending_cells: pend.cells,
+                pending_transients: pend.transients,
+                first_t: pend.first_t,
+                last_t: pend.last_t,
+                recent_frames: &self.recent_frames,
+                animations: &self.animations,
+                animations_changed,
+            })
         } else {
             e.call(&req, self.limits.call_ms).unwrap_or_else(|| null::decide(allowed))
         };
@@ -832,20 +857,52 @@ impl Engine {
     }
 }
 
+/// The `sig` grapheme without cloning: a blank `" "` normalises to empty.
+#[inline]
+fn nch(c: &Cell) -> &str {
+    if c.ch == " " { "" } else { c.ch.as_str() }
+}
+
+#[inline]
+fn style_of(c: &Cell) -> (crate::screen::Rgb, crate::screen::Rgb, bool, bool, bool) {
+    (c.fg, c.bg, c.bold, c.dim, c.underline)
+}
+
+/// Normalized (`sig`) equality of row `r` in two screens of equal width, without allocating.
+#[inline]
+fn row_equal(p: &Screen, cur: &Screen, r: usize) -> bool {
+    let w = cur.cols;
+    let (pr, cr) = (&p.cells[r * w..(r + 1) * w], &cur.cells[r * w..(r + 1) * w]);
+    // Bit-identical cells are normalized-equal; only a differing cell needs the normalized comparison.
+    pr == cr || pr.iter().zip(cr).all(|(a, b)| a == b || (nch(a) == nch(b) && style_of(a) == style_of(b)))
+}
+
 /// Built-in `detect=exact`: per-cell comparison with the previous frame, merged into row rectangles of one kind.
-fn exact_detect(prev: Option<&Screen>, cur: &Screen) -> Vec<(Rect, String)> {
+/// C-W1: rows that are normalized-equal to the previous frame are skipped by a borrow-only comparison,
+/// so an unchanged frame costs no allocation. Output is identical to the per-cell `sig` scan.
+pub fn exact_detect(prev: Option<&Screen>, cur: &Screen) -> Vec<(Rect, String)> {
     let mut out: Vec<(Rect, String)> = Vec::new();
     for r in 0..cur.rows {
+        if let Some(p) = prev
+            && p.cols == cur.cols
+            && r < p.rows
+            && row_equal(p, cur, r)
+        {
+            continue;
+        }
         for c in 0..cur.cols {
-            let now = sig(cur.at(r, c));
-            let before = prev.filter(|p| r < p.rows && c < p.cols).map(|p| sig(p.at(r, c)));
-            let kind = match before {
+            let now = cur.at(r, c);
+            let kind = match prev.filter(|p| r < p.rows && c < p.cols).map(|p| p.at(r, c)) {
                 None => "unknown",
-                Some(b) if b == now => continue,
                 Some(b) => {
-                    let glyph = b.ch != now.ch;
-                    let style = (b.fg, b.bg, b.bold, b.dim, b.underline) != (now.fg, now.bg, now.bold, now.dim, now.underline);
-                    if glyph && style { "both" } else if glyph { "glyph" } else { "style" }
+                    let glyph = nch(b) != nch(now);
+                    let style = style_of(b) != style_of(now);
+                    match (glyph, style) {
+                        (false, false) => continue,
+                        (true, true) => "both",
+                        (true, false) => "glyph",
+                        (false, true) => "style",
+                    }
                 }
             };
             match out.last_mut() {

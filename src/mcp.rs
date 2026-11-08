@@ -30,7 +30,7 @@ pub struct LookParams {
     pub rows: Option<usize>,
     /// Screenshot only: the terminal area inside the image as "x,y,w,h" pixels. Default: detected (handles window chrome and padding); the result reports it.
     pub viewport: Option<String>,
-    /// Return the numbered overlay image with the list. Default true. Set false for text only.
+    /// Return the numbered overlay image with the list. Default false (text and structured objects only); set true to render it.
     pub image: Option<bool>,
     /// Zone grid "<rows>x<cols>", at most 26 zones. Default "3x4" (A-L).
     pub zones: Option<String>,
@@ -145,6 +145,7 @@ impl Server {
             pane: p.pane.clone(),
             min_delivery_ms: p.min_delivery_ms.unwrap_or(crate::delta::DEFAULT_MIN_DELIVERY_MS),
             force_keyframe: p.keyframe.unwrap_or(false),
+            overlay: false,
         };
         match tokio::task::spawn_blocking(move || crate::delta::observe_delta(&opts)).await {
             Ok(Ok(d)) => {
@@ -300,11 +301,11 @@ Give `pane` for a live Zellij pane (exact text). Give `image_path`, `cols`, `row
             Ok(z) => z.unwrap_or(look::DEFAULT_ZONES),
             Err(e) => return fail(e),
         };
-        let opts = Options { source, zones, max_objects: p.max_objects.unwrap_or(look::DEFAULT_MAX_OBJECTS) };
+        let opts = Options { source, zones, max_objects: p.max_objects.unwrap_or(look::DEFAULT_MAX_OBJECTS), overlay: p.image.unwrap_or(false) };
         match tokio::task::spawn_blocking(move || look::look(&opts)).await {
             Ok(Ok(l)) => {
                 let mut content = vec![ContentBlock::text(l.text)];
-                if p.image.unwrap_or(true) {
+                if p.image.unwrap_or(false) && !l.png.is_empty() {
                     content.push(ContentBlock::image(base64::engine::general_purpose::STANDARD.encode(&l.png), "image/png"));
                 }
                 let mut result = CallToolResult::success(content);

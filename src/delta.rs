@@ -35,6 +35,9 @@ pub struct DeltaOptions {
     pub pane: String,
     pub min_delivery_ms: u64,
     pub force_keyframe: bool,
+    /// Write the delta/keyframe PNG under the runtime dir and report its path. The PNG bytes are
+    /// returned in memory either way.
+    pub overlay: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -159,7 +162,7 @@ pub fn observe_delta(opts: &DeltaOptions) -> Result<DeltaResult, String> {
     let mut screen = Screen::from_ansi_rows(&dump, p.cols, p.rows);
     screen.cursor = p.cursor;
     let at_ms = now_ms()?;
-    step_screen_delta(&session_key, &id, &screen, at_ms, opts.min_delivery_ms, opts.force_keyframe)
+    step_screen_delta_with(&session_key, &id, &screen, at_ms, opts.min_delivery_ms, opts.force_keyframe, opts.overlay)
 }
 
 /// Core stateful 5 Hz delta + sub-window velocity step on a `Screen` at `at_ms`.
@@ -170,6 +173,19 @@ pub fn step_screen_delta(
     at_ms: u64,
     min_delivery_ms: u64,
     force_keyframe: bool,
+) -> Result<DeltaResult, String> {
+    step_screen_delta_with(session, pane, screen, at_ms, min_delivery_ms, force_keyframe, true)
+}
+
+/// As `step_screen_delta`; `write_files` controls whether the PNG is also written under the runtime dir.
+pub fn step_screen_delta_with(
+    session: &str,
+    pane: &str,
+    screen: &Screen,
+    at_ms: u64,
+    min_delivery_ms: u64,
+    force_keyframe: bool,
+    write_files: bool,
 ) -> Result<DeltaResult, String> {
     let id = zellij::normalize(pane);
     let path = delta_state_path(session, &id)?;
@@ -201,7 +217,7 @@ pub fn step_screen_delta(
         let tracker = SubWindowTracker::new(screen.clone(), at_ms);
         let summary = tracker.summary();
         let png = encode_full_keyframe(screen, &objs, &zones, fonts)?;
-        let out_path = write_artifact(&format!("{snapshot}-keyframe.png"), &png)?;
+        let out_path = write_artifact(&format!("{snapshot}-keyframe.png"), &png, write_files)?;
         let full_bytes = png.len();
         let saved = SavedDelta {
             tracker,
@@ -360,7 +376,7 @@ pub fn step_screen_delta(
     // Case 3: Full-screen keyframe (>50% cells changed, >=5000ms elapsed, resize, or forced).
     if need_keyframe {
         let png = encode_full_keyframe(screen, &objs, &zones, fonts)?;
-        let out_path = write_artifact(&format!("{snapshot}-keyframe.png"), &png)?;
+        let out_path = write_artifact(&format!("{snapshot}-keyframe.png"), &png, write_files)?;
         let full_bytes = png.len();
         let changed_rects = if size_changed || changed_cells == 0 {
             vec![[0, 0, screen.rows.saturating_sub(1), screen.cols.saturating_sub(1)]]
@@ -414,7 +430,7 @@ pub fn step_screen_delta(
     delta_img
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .map_err(|e| format!("cannot encode delta png: {e}"))?;
-    let out_path = write_artifact(&format!("{snapshot}-delta.png"), &png)?;
+    let out_path = write_artifact(&format!("{snapshot}-delta.png"), &png, write_files)?;
     let full_bytes = if saved.last_full_keyframe_bytes > 0 {
         saved.last_full_keyframe_bytes
     } else {
@@ -476,8 +492,8 @@ fn encode_full_keyframe(screen: &Screen, objs: &[Obj], zones: &Zones, fonts: &re
     Ok(png)
 }
 
-fn write_artifact(filename: &str, png: &[u8]) -> Result<Option<PathBuf>, String> {
-    if png.is_empty() {
+fn write_artifact(filename: &str, png: &[u8], write_files: bool) -> Result<Option<PathBuf>, String> {
+    if png.is_empty() || !write_files {
         return Ok(None);
     }
     let dir = runtime_root()?;
