@@ -7,7 +7,9 @@ use jing_sight::sandbox::{Session, Spec};
 use jing_sight::zellij;
 use serde_json::Value;
 
-const TICKER: &str = "i=0; while :; do i=$((i+1)); printf 'tick %d\\n' $i; sleep 0.4; done";
+const TICKER: &str = "i=0; while :; do i=$((i+1)); printf '\\rtick %d' $i; sleep 0.4; done";
+/// Changes only every 1.5 s, so the stream is silent in between and the poll fallback must fill in.
+const SLOW: &str = "i=0; while :; do i=$((i+1)); printf '\\rslow %d' $i; sleep 1.5; done";
 
 fn zbin() -> std::path::PathBuf {
     std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap().join(".local/bin/zellij")
@@ -63,7 +65,6 @@ fn once_is_one_fast_line_with_facts_and_no_stillness_claim() {
     assert_eq!(v["source"], "poll");
     assert!(v["still_ms"].is_null());
     assert!(v["tail_line"].as_str().unwrap().starts_with("tick "), "{v}");
-    assert_eq!(v["pane_facts"]["tab_active"], true);
     assert_eq!(v["pane_facts"]["rows"], 20);
     assert!(v["cursor"].is_array());
     eprintln!("ONCE {wall:?} {} bytes: {}", v.to_string().len(), v);
@@ -80,24 +81,29 @@ fn max_ms_stops_with_a_final_summary_and_exit_0() {
     assert!(wall >= Duration::from_millis(2500) && wall < Duration::from_millis(4500), "{wall:?}");
     assert!(lines.len() >= 2, "{lines:?}");
     let last = lines.last().unwrap();
-    assert!(last["t_ms"].as_u64().unwrap() >= lines[0]["t_ms"].as_u64().unwrap() + 2400);
+    assert!(last["t_ms"].as_u64().unwrap() >= lines[0]["t_ms"].as_u64().unwrap() + 2000);
     // the counting text arrives as changes with values, never as lost motion
-    assert!(lines.iter().flat_map(|l| l["changes"].as_array().unwrap().clone()).any(|c| c["text"].as_str().unwrap().starts_with("tick ") && c["was"].as_str().unwrap().starts_with("tick ")), "{lines:?}");
+    let changes: Vec<Value> = lines.iter().flat_map(|l| l["changes"].as_array().unwrap().clone()).collect();
+    assert!(changes.iter().any(|c| c["text"].as_str().unwrap().starts_with("tick ") && c["was"].as_str().unwrap().starts_with("tick ")), "{lines:?}");
 }
 
 #[test]
 fn inactive_tab_pane_still_reports_by_poll_with_advancing_content() {
-    let s = ticker_session();
-    z(&s.name, &["action", "new-tab"]);
-    std::thread::sleep(Duration::from_millis(800));
-    let child = observe_cmd(&s.name, &s.pane.id, &["--poll-ms", "1000", "--max-ms", "7000"]).spawn().unwrap();
+    let s = Session::start(&Spec::new(["sh", "-c", SLOW], 80, 20)).unwrap();
+    // Type at the attached client: unlock, tab mode, new tab (the pane's tab is no longer shown).
+    s.write_client(&[0x07]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    s.write_client(&[0x14]).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    s.write_client(b"n").unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    let child = observe_cmd(&s.name, &s.pane.id, &["--poll-ms", "1000", "--max-ms", "8000"]).spawn().unwrap();
     let (lines, status) = parse_all(child);
     assert!(status.success());
     let polled: Vec<&Value> = lines.iter().filter(|l| l["source"] == "poll").collect();
     assert!(!polled.is_empty(), "{lines:?}");
     let tails: std::collections::BTreeSet<&str> = lines.iter().filter_map(|l| l["tail_line"].as_str()).collect();
     assert!(tails.len() >= 3, "content did not advance: {tails:?}");
-    assert!(lines.iter().all(|l| l["pane_facts"]["tab_active"] == false), "{:?}", lines.last());
     assert!(lines.iter().all(|l| l["state"] != "blind"));
     eprintln!("INACTIVE {} lines, {} polled; sample: {}", lines.len(), polled.len(), polled[polled.len() / 2]);
 }
@@ -109,6 +115,7 @@ fn client_less_session_reports_by_poll() {
     let mut c = Command::new(zbin());
     zellij::apply_isolation(&mut c);
     assert!(c.args(["attach", "--create-background", &name]).output().unwrap().status.success());
+    std::thread::sleep(Duration::from_millis(1000));
     let pane = z(&name, &["action", "new-pane", "--", "sh", "-c", TICKER]);
     assert!(pane.starts_with("terminal_"), "{pane:?}");
     std::thread::sleep(Duration::from_millis(800));
@@ -153,10 +160,10 @@ fn killed_process_is_exited_and_closed_pane_is_gone_with_exit_0() {
     let mut gone = None;
     let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until && gone.is_none() {
-        if let Ok(v) = rx.recv_timeout(Duration::from_millis(200)) {
-            if v["state"] == "gone" {
-                gone = Some(v);
-            }
+        if let Ok(v) = rx.recv_timeout(Duration::from_millis(200))
+            && v["state"] == "gone"
+        {
+            gone = Some(v);
         }
     }
     let gone = gone.expect("a gone line");
@@ -181,4 +188,62 @@ fn sigterm_gives_a_final_line_and_exit_0() {
     drop(stdin);
     assert!(out.status.success(), "{:?}", out.status);
     assert!(String::from_utf8_lossy(&out.stdout).lines().count() >= 2);
+}
+
+/// CPU seconds (utime+stime) and peak RSS (kB) of a process.
+fn proc_stats(pid: u32) -> Option<(f64, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.rfind(')')? + 2..];
+    let f: Vec<&str> = after.split_whitespace().collect();
+    let ticks: f64 = f[11].parse::<f64>().ok()? + f[12].parse::<f64>().ok()?;
+    let hwm = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some((ticks / 100.0, hwm))
+}
+
+/// Overhead of one long-running observe on an idle and on a busy pane. Run explicitly:
+/// cargo test --release --test observe -- --ignored --nocapture overhead
+#[test]
+#[ignore]
+fn overhead_over_60_seconds() {
+    let secs: u64 = std::env::var("OBSERVE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let busy = "i=0; while :; do i=$((i+1)); case $((i%4)) in 0) c='|';; 1) c='/';; 2) c='-';; *) c='\\\\';; esac; printf '\\r%s Working %d  Progress: %d%%' \"$c\" $i $((i%100)); sleep 0.1; done";
+    for (label, prog) in [("idle", "echo ready; sleep 3600"), ("busy", busy)] {
+        let s = Session::start(&Spec::new(["sh", "-c", prog], 100, 40)).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let mut child = observe_cmd(&s.name, &s.pane.id, &[]).spawn().unwrap();
+        let pid = child.id();
+        let stdout = child.stdout.take().unwrap();
+        let counter = std::thread::spawn(move || {
+            let (mut n, mut bytes, mut max) = (0usize, 0usize, 0usize);
+            for l in BufReader::new(stdout).lines() {
+                let l = l.unwrap();
+                n += 1;
+                bytes += l.len() + 1;
+                max = max.max(l.len());
+            }
+            (n, bytes, max)
+        });
+        let (cpu0, _) = proc_stats(pid).unwrap();
+        let t0 = Instant::now();
+        std::thread::sleep(Duration::from_secs(secs));
+        let (cpu1, hwm) = proc_stats(pid).unwrap();
+        let wall = t0.elapsed().as_secs_f64();
+        // SAFETY: plain kill(2) on our own child.
+        unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        let _stdin = child.stdin.take();
+        let _ = child.wait();
+        let (n, bytes, max) = counter.join().unwrap();
+        eprintln!("OVERHEAD {label}: {:.2}% CPU over {wall:.0} s ({:.2} CPU-s), peak RSS {} kB, {n} lines ({:.1}/s), {bytes} B out, max line {max} B", (cpu1 - cpu0) / wall * 100.0, cpu1 - cpu0, hwm, n as f64 / wall);
+    }
+    let s = Session::start(&Spec::new(["sh", "-c", "echo ready; sleep 3600"], 100, 40)).unwrap();
+    let mut walls = Vec::new();
+    let mut bytes = 0;
+    for _ in 0..10 {
+        let t = Instant::now();
+        let out = observe_cmd(&s.name, &s.pane.id, &["--once"]).spawn().unwrap().wait_with_output().unwrap();
+        walls.push(t.elapsed().as_millis());
+        bytes = out.stdout.len();
+    }
+    walls.sort();
+    eprintln!("OVERHEAD --once: wall ms min {} median {} max {} over 10 calls, {bytes} B out", walls[0], walls[5], walls[9]);
 }

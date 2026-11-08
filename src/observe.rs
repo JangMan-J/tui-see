@@ -182,11 +182,24 @@ pub struct Tracker {
     facts: Option<Facts>,
     gone: bool,
     slow: BTreeMap<(usize, usize), VecDeque<(u64, String)>>,
+    /// Change times per cell (last 10 s), for animation rates.
+    hist: BTreeMap<(usize, usize), VecDeque<u64>>,
+    /// Cells that changed in a frame and are not yet part of any delivery: (change time).
+    unclaimed: BTreeMap<(usize, usize), u64>,
     last_emit_ms: Option<u64>,
     last_state: Option<State>,
     pub done: bool,
 }
 
+fn rate(h: &VecDeque<u64>) -> Option<f64> {
+    if h.len() < 2 {
+        return None;
+    }
+    let span = (h.back().unwrap() - h.front().unwrap()).max(1) as f64 / 1000.0;
+    Some((h.len() - 1) as f64 / span)
+}
+
+#[allow(dead_code)]
 fn parse_hz(text: &str) -> Option<f64> {
     let head = text.split(" Hz").next()?;
     if head.len() == text.len() {
@@ -222,6 +235,8 @@ impl Tracker {
             facts: None,
             gone: false,
             slow: BTreeMap::new(),
+            hist: BTreeMap::new(),
+            unclaimed: BTreeMap::new(),
             last_emit_ms: None,
             last_state: None,
             done: false,
@@ -284,17 +299,29 @@ impl Tracker {
         }
         let differs = self.cur.as_ref().is_none_or(|p| !same_chars(p, &screen));
         if let Some(prev) = self.cur.as_ref().filter(|p| p.rows == screen.rows && p.cols == screen.cols) {
-            for (i, (a, b)) in prev.cells.iter().zip(&screen.cells).enumerate() {
-                if norm(&a.ch) != norm(&b.ch) {
-                    let cell = (i / screen.cols, i % screen.cols);
-                    if source == Source::Poll {
-                        self.slow.entry(cell).or_default().push_back((now, norm(&b.ch).to_string()));
-                    }
-                    // A recognised animation cell that changed again is still ongoing.
-                    if let Some(a) = self.known.get_mut(&cell) {
-                        a.seen_ms = now;
-                        self.last_anim_ms = Some(now);
-                    }
+            let changed: Vec<usize> = prev.cells.iter().zip(&screen.cells).enumerate().filter(|(_, (a, b))| norm(&a.ch) != norm(&b.ch)).map(|(i, _)| i).collect();
+            // A redraw or scroll (a quarter of the screen) is content, not an animation: do not track it.
+            let track = changed.len() * 4 <= screen.cols * screen.rows;
+            for i in changed {
+                let cell = (i / screen.cols, i % screen.cols);
+                if source == Source::Poll {
+                    self.slow.entry(cell).or_default().push_back((now, norm(&screen.cells[i].ch).to_string()));
+                }
+                if !track {
+                    continue;
+                }
+                let h = self.hist.entry(cell).or_default();
+                h.push_back(now);
+                while h.front().is_some_and(|t| now.saturating_sub(*t) > SLOW_ANIM_WINDOW_MS) {
+                    h.pop_front();
+                }
+                // A recognised animation cell that changed again is still ongoing.
+                if let Some(a) = self.known.get_mut(&cell) {
+                    a.seen_ms = now;
+                    a.hz = rate(h);
+                    self.last_anim_ms = Some(now);
+                } else {
+                    self.unclaimed.entry(cell).or_insert(now);
                 }
             }
         }
@@ -354,14 +381,20 @@ impl Tracker {
         for d in new {
             let t_ms = d.t / 1_000_000;
             self.known.retain(|_, a| now.saturating_sub(a.seen_ms) <= keep);
-            for rect in &d.animations {
-                let hz = d.items.iter().find(|i| i.state == "motion" && i.rect == Some(*rect)).and_then(|i| parse_hz(&i.text));
-                for r in rect[0]..=rect[2] {
-                    for c in rect[1]..=rect[3] {
-                        self.known.insert((r, c), Anim { hz, seen_ms: t_ms });
-                    }
+            // Rects the engine delivered as content. Changed cells before this delivery that it left out
+            // were separated as animation; cells it covered are content.
+            let rects: Vec<[usize; 4]> = d.items.iter().filter(|i| i.state != "motion").filter_map(|i| i.rect).collect();
+            let whole_screen = d.items.iter().any(|i| i.state != "motion" && i.rect.is_none());
+            let covered = |(r, c): (usize, usize)| whole_screen || rects.iter().any(|q| r >= q[0] && r <= q[2] && c >= q[1] && c <= q[3]);
+            let settled: Vec<(usize, usize)> = self.unclaimed.iter().filter(|(_, t)| **t <= t_ms).map(|(c, _)| *c).collect();
+            for cell in settled {
+                let t = self.unclaimed.remove(&cell).unwrap_or(t_ms);
+                if covered(cell) {
+                    self.known.remove(&cell);
+                } else {
+                    self.known.insert(cell, Anim { hz: self.hist.get(&cell).and_then(rate), seen_ms: t });
+                    self.last_anim_ms = Some(self.last_anim_ms.map_or(t, |x| x.max(t)));
                 }
-                self.last_anim_ms = Some(self.last_anim_ms.map_or(t_ms, |x| x.max(t_ms)));
             }
             for (cell, hz) in &slow {
                 self.known.entry(*cell).and_modify(|a| a.hz = Some(*hz)).or_insert(Anim { hz: Some(*hz), seen_ms: now });
@@ -369,7 +402,7 @@ impl Tracker {
             }
             let anim_cells: BTreeSet<(usize, usize)> = self.known.keys().copied().collect();
             let changes = match (&self.reported, &self.cur) {
-                (Some(p), Some(c)) => diff(p, c, &anim_cells),
+                (Some(p), Some(c)) => diff(p, c, &anim_cells, |r| whole_screen || rects.iter().any(|q| r >= q[0] && r <= q[2])),
                 _ => Vec::new(),
             };
             if !changes.is_empty() {
@@ -411,6 +444,19 @@ impl Tracker {
             }
         }
         self.absorb(now);
+        self.suppress_stale(now);
+    }
+
+    /// Changed cells the engine has not delivered for longer than a settle window were separated as
+    /// animation (the engine delivers nothing for them): they become known animations.
+    fn suppress_stale(&mut self, now: u64) {
+        let margin = 1500u64;
+        let stale: Vec<((usize, usize), u64)> = self.unclaimed.iter().filter(|(_, t)| now.saturating_sub(**t) > margin).map(|(c, t)| (*c, *t)).collect();
+        for (cell, t) in stale {
+            self.unclaimed.remove(&cell);
+            self.known.insert(cell, Anim { hz: self.hist.get(&cell).and_then(rate), seen_ms: t });
+            self.last_anim_ms = Some(self.last_anim_ms.map_or(t, |x| x.max(t)));
+        }
     }
 
     /// Advance the engine to now and return the summary lines due (state change, settled significant
@@ -500,7 +546,7 @@ fn same_chars(a: &Screen, b: &Screen) -> bool {
 
 /// Rows whose characters differ outside skip cells and outside the footer (typing in the input box and
 /// statusline counters are not content movement).
-fn diff(prev: &Screen, cur: &Screen, skip: &BTreeSet<(usize, usize)>) -> Vec<Change> {
+fn diff(prev: &Screen, cur: &Screen, skip: &BTreeSet<(usize, usize)>, row_delivered: impl Fn(usize) -> bool) -> Vec<Change> {
     if prev.rows != cur.rows || prev.cols != cur.cols {
         return Vec::new();
     }
@@ -508,7 +554,7 @@ fn diff(prev: &Screen, cur: &Screen, skip: &BTreeSet<(usize, usize)>) -> Vec<Cha
     let (pr, cr) = (rows_of(prev), rows_of(cur));
     let limit = [footer_start(&pr), footer_start(&cr)].into_iter().flatten().min().unwrap_or(cur.rows);
     let mut out = Vec::new();
-    for r in 0..limit {
+    for r in (0..limit).filter(|&r| row_delivered(r)) {
         let changed = (0..cur.cols).any(|c| !skip.contains(&(r, c)) && norm(&prev.at(r, c).ch) != norm(&cur.at(r, c).ch));
         if changed {
             out.push(Change { row: r, text: cr[r].clone(), was: pr[r].clone() });
@@ -669,7 +715,7 @@ pub fn run(cfg: Config, max_ms: Option<u64>) -> Result<(), String> {
             }
         }
         // Poll fallback: nothing from either source for poll_ms.
-        if !tr.done && tr.quiet_ms(now()) >= poll_ms && last_poll.is_none_or(|t| now().saturating_sub(t) >= poll_ms) {
+        if !tr.done && (tr.quiet_ms(now()) >= poll_ms || !tr.have_frame()) && last_poll.is_none_or(|t| now().saturating_sub(t) >= poll_ms) {
             last_poll = Some(now());
             if let Ok(text) = zellij::dump(Some(&session), &pane) {
                 let changed = tr.frame(now(), Source::Poll, &text);
@@ -854,6 +900,29 @@ mod tests {
         assert!(hz.as_f64().is_some_and(|h| h > 1.0), "{hz}");
         let v = t.summary(9250, t.state_at(9250));
         assert_eq!(v["animations"][0]["row"], 0);
+    }
+
+    #[test]
+    fn a_fast_stream_counter_arrives_as_values_not_motion() {
+        let mut t = tracker();
+        t.frame(0, Source::Stream, &page("0%", "1"));
+        t.tick(0);
+        let mut texts: Vec<String> = Vec::new();
+        for i in 1..=60u64 {
+            let now = i * 100;
+            t.frame(now, Source::Stream, &page(&format!("{i}%"), "1"));
+            for l in t.tick(now + 50) {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                texts.extend(v["changes"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()));
+            }
+        }
+        for l in t.tick(6900) {
+            let v: Value = serde_json::from_str(&l).unwrap();
+            texts.extend(v["changes"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()));
+        }
+        assert!(texts.iter().any(|x| x == "Progress: 60%"), "{texts:?}");
+        assert!(texts.len() >= 5, "{texts:?}");
+        assert!(t.summary(6900, State::Moving)["animations"].as_array().unwrap().is_empty());
     }
 
     #[test]

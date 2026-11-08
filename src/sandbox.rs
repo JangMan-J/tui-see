@@ -121,6 +121,14 @@ impl Session {
         zellij::zellij(Some(&self.name), &["action", "write-chars", "--pane-id", &self.pane.id, "--", text]).map(|_| ())
     }
 
+    /// Write raw bytes to the attached client's terminal (as a user typing at it), for client-side
+    /// effects such as switching tabs that no CLI action reaches.
+    pub fn write_client(&self, bytes: &[u8]) -> Result<(), String> {
+        // SAFETY: writing from a live buffer to a descriptor this struct owns.
+        let n = unsafe { libc::write(self.master.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        if n < 0 { Err(std::io::Error::last_os_error().to_string()) } else { Ok(()) }
+    }
+
     /// Send one key by name (`Enter`, `Down`, `Ctrl u`, ...).
     pub fn send_key(&self, key: &str) -> Result<(), String> {
         zellij::zellij(Some(&self.name), &["action", "send-keys", "--pane-id", &self.pane.id, "--", key]).map(|_| ())
