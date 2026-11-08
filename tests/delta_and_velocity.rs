@@ -113,3 +113,30 @@ fn eye_ingest_captures_intermediate_bounce_between_5hz_delta_polls() {
 
     let _ = std::fs::remove_file(delta_state_path(&session, pane).unwrap());
 }
+
+#[test]
+fn markers_blob_only_when_a_marker_is_tracked() {
+    use jing_sight::delta::step_screen_delta_with;
+    // Arena with a moving marker: markers are reported alongside the velocity output.
+    let session = format!("integ-slim-arena-{}", std::process::id());
+    let pane = "terminal_78";
+    let _ = std::fs::remove_file(delta_state_path(&session, pane).unwrap());
+    let a = make_arena_frame(0, 0, 79, '|', true).screen;
+    let b = make_arena_frame(1, 70, 80, '|', false).screen;
+    let c = make_arena_frame(2, 200, 79, '|', false).screen;
+    step_screen_delta_with(&session, pane, &a, 0, 200, false, false).unwrap();
+    ingest_from_eye(&session, pane, &b, 70).unwrap();
+    let r = step_screen_delta_with(&session, pane, &c, 200, 200, false, false).unwrap();
+    assert!(r.path.is_none(), "no artifact file without overlay");
+    assert!(!r.json["subframe_motion"]["velocity"].as_array().unwrap().is_empty());
+    assert!(r.json["subframe_motion"]["markers"].as_array().is_some_and(|m| !m.is_empty()));
+
+    // Ordinary text pane: nothing moves, so no markers blob (only the summary fields).
+    let session = format!("integ-slim-text-{}", std::process::id());
+    let _ = std::fs::remove_file(delta_state_path(&session, pane).unwrap());
+    let rows = |t: &str| Screen::from_ansi_rows(&format!("Progress: {t}\n\n\nstatus line"), 40, 4);
+    step_screen_delta_with(&session, pane, &rows("46%"), 0, 200, false, false).unwrap();
+    let r = step_screen_delta_with(&session, pane, &rows("47%"), 400, 200, false, false).unwrap();
+    assert!(r.json["subframe_motion"].get("markers").is_none(), "{}", r.json["subframe_motion"]);
+    assert!(r.json.to_string().len() < 4000);
+}

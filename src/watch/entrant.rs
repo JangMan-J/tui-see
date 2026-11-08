@@ -175,7 +175,9 @@ impl Entrant {
         match (slot, name) {
             ("detect", "exact")
             | ("separate", "recurrence")
+            | ("separate", "looping")
             | ("decide", "quiet")
+            | ("decide", "adaptive")
             | ("refresh", "cadence")
             | ("compose", "objects")
             | ("rank", "state-priority") => {}

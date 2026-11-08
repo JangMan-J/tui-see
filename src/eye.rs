@@ -308,7 +308,10 @@ impl SubWindowTracker {
                 }));
             }
         }
-        json!({
+        // The per-marker blob is omitted unless some marker is actually tracked (moved or has a velocity);
+        // on an ordinary agent pane it is hundreds of idle markers (~98% of a watch/delta line).
+        let tracked: Vec<&&MarkerSubWindow> = markers.iter().filter(|m| m.velocity.is_some() || m.peak_manhattan > 0 || m.bounced).collect();
+        let mut out = json!({
             "frames_folded": self.frames_folded,
             "window_dt_ms": self.last_at_ms.saturating_sub(self.baseline_at_ms),
             "peak_displacement": peak_disp,
@@ -317,8 +320,11 @@ impl SubWindowTracker {
             "velocity": vel_list,
             "velocity_changes": self.velocity_changes,
             "occluded": self.occluded,
-            "markers": markers,
-        })
+        });
+        if !tracked.is_empty() {
+            out["markers"] = json!(tracked);
+        }
+        out
     }
 
     /// Advance the baseline to the latest observed screen after a 5 Hz delivery, retaining marker IDs and velocities.
