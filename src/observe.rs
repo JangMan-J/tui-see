@@ -909,6 +909,67 @@ mod tests {
     }
 
     const PI: &str = include_str!("../tests/data/observe/pi-idle.ansi");
+    const LIVE_72X127: &str = include_str!("../tests/data/observe/live-72x127.ansi");
+    const LIVE_DIRECTOR: &str = include_str!("../tests/data/observe/live-director.ansi");
+
+    /// A tracker with the pane facts of a real 72-row x 127-column agent pane (or the given dims).
+    fn live_tracker(rows: usize, cols: usize) -> Tracker {
+        let mut t = Tracker::new(cfg(), 1_000_000, 0);
+        t.facts(Facts { rows, cols, ..facts(false) });
+        t
+    }
+
+    #[test]
+    fn live_pi_fixture_tail_is_content_and_statusline_is_footer() {
+        // A real 72x127 agent pane (saved from dump-screen --ansi): the summary's tail_line is the
+        // last content line above the footer band, and the footer holds the Pi statusline rows.
+        let mut t = live_tracker(72, 127);
+        t.frame(1000, Source::Poll, LIVE_72X127);
+        let v: Value = serde_json::from_str(&t.final_line(1000)).unwrap();
+        assert_eq!(v["state"], "still");
+        assert_eq!(v["tail_line"], " Elapsed 24m 5s");
+        let f = v["footer"].as_array().unwrap();
+        assert_eq!(f.len(), 4, "{f:?}");
+        assert!(f[0].as_str().unwrap().chars().all(|c| c == '─'), "{f:?}");
+        assert!(f.iter().any(|l| l.as_str().unwrap().contains("~/scratch")), "{f:?}");
+        assert!(f.iter().any(|l| l.as_str().unwrap().contains("10.0%/1.0M (auto)") && l.as_str().unwrap().contains("z-ai/glm-5.3-flash")), "{f:?}");
+        assert!(v["lines"].as_array().unwrap().iter().all(|l| !l.as_str().unwrap().contains("10.0%/1.0M") && !l.as_str().unwrap().contains("glm-5.3-flash")), "{:?}", v["lines"]);
+    }
+
+    #[test]
+    fn live_director_fixture_footer_holds_rule_and_statusline() {
+        let mut t = live_tracker(75, 127);
+        t.frame(1000, Source::Poll, LIVE_DIRECTOR);
+        let v: Value = serde_json::from_str(&t.final_line(1000)).unwrap();
+        assert_eq!(v["state"], "still");
+        assert!(v["tail_line"].as_str().unwrap().starts_with('│'), "{}", v["tail_line"]);
+        let f = v["footer"].as_array().unwrap();
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert!(f[0].as_str().unwrap().starts_with('╰') && f[0].as_str().unwrap().contains('╯'), "{f:?}");
+        assert!(f[1].as_str().unwrap().contains("28.6%/1.0M") && f[1].as_str().unwrap().contains("99.7%"), "{f:?}");
+        assert!(v["lines"].as_array().unwrap().iter().all(|l| !l.as_str().unwrap().contains("28.6%/1.0M")), "{:?}", v["lines"]);
+    }
+
+    #[test]
+    fn once_pipeline_on_the_big_live_fixture_is_bounded() {
+        // Regression guard for the describe_state quadratics (per-cell scans over thousands of
+        // chip/marker JSON entries): one --once on this fixture took ~21 s in release and made
+        // every live look report blind. The grid/hash lookups keep it at milliseconds; 2 s also
+        // admits a debug build.
+        let t0 = Instant::now();
+        let mut t = live_tracker(72, 127);
+        t.frame(1000, Source::Poll, LIVE_72X127);
+        let line = t.final_line(1000);
+        assert!(t0.elapsed() < Duration::from_secs(2), "first frame + summary took {:?}", t0.elapsed());
+        assert!(line.len() <= MAX_LINE_BYTES, "{}", line.len());
+        // A window look folds frames at poll rate: per-frame cost must stay bounded too.
+        let t1 = Instant::now();
+        for i in 1..=5u64 {
+            t.frame(1000 + i * 500, Source::Poll, LIVE_72X127);
+            t.tick(1000 + i * 500 + 100);
+        }
+        assert!(t1.elapsed() < Duration::from_secs(2), "5 folded frames took {:?}", t1.elapsed());
+    }
     const KIMI: &str = include_str!("../tests/data/observe/kimi-idle.ansi");
     const CODEX: &str = include_str!("../tests/data/observe/codex-idle.ansi");
     const CLAUDE_DIALOG: &str = include_str!("../tests/data/observe/claude-idle.ansi");
