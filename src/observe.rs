@@ -183,6 +183,9 @@ struct Anim {
     seen_ms: u64,
 }
 
+/// One poll-frame sample of a cell: (time, glyph, row text).
+type SlowSample = (u64, String, String);
+
 pub struct Tracker {
     cfg: Config,
     wall0_ms: u64,
@@ -203,11 +206,16 @@ pub struct Tracker {
     dirty: bool,
     facts: Option<Facts>,
     gone: bool,
-    slow: BTreeMap<(usize, usize), VecDeque<(u64, String)>>,
+    /// Per-cell poll-frame samples, for the slow animation filter.
+    slow: BTreeMap<(usize, usize), VecDeque<SlowSample>>,
     /// Change times per cell (last 10 s), for animation rates.
     hist: BTreeMap<(usize, usize), VecDeque<u64>>,
     /// Cells that changed in a frame and are not yet part of any delivery: (change time).
     unclaimed: BTreeMap<(usize, usize), u64>,
+    /// Cells whose change was delivered as a significant value (a `changes` entry): (delivery
+    /// time). A cell delivered as a value inside the animation evidence window is content, never
+    /// an animation — a "Progress: NN%" counter must not also be reported as motion.
+    values: BTreeMap<(usize, usize), u64>,
     last_emit_ms: Option<u64>,
     last_state: Option<State>,
     pub done: bool,
@@ -259,6 +267,7 @@ impl Tracker {
             slow: BTreeMap::new(),
             hist: BTreeMap::new(),
             unclaimed: BTreeMap::new(),
+            values: BTreeMap::new(),
             last_emit_ms: None,
             last_state: None,
             done: false,
@@ -271,6 +280,16 @@ impl Tracker {
 
     fn blind_after_ms(&self) -> u64 {
         (2 * self.cfg.poll_ms).max(5000)
+    }
+
+    /// How long a delivered value keeps a cell out of the animation inference: the change window.
+    fn value_window_ms(&self) -> u64 {
+        self.window_ms()
+    }
+
+    /// A cell delivered as a value inside that window is content, never an animation.
+    fn value_fresh(&self, now: u64, cell: &(usize, usize)) -> bool {
+        self.values.get(cell).is_some_and(|t| now.saturating_sub(*t) < self.value_window_ms())
     }
 
     pub fn facts(&mut self, f: Facts) {
@@ -324,10 +343,12 @@ impl Tracker {
             let changed: Vec<usize> = prev.cells.iter().zip(&screen.cells).enumerate().filter(|(_, (a, b))| norm(&a.ch) != norm(&b.ch)).map(|(i, _)| i).collect();
             // A redraw or scroll (a quarter of the screen) is content, not an animation: do not track it.
             let track = changed.len() * 4 <= screen.cols * screen.rows;
+            let mut row_texts: BTreeMap<usize, String> = BTreeMap::new();
             for i in changed {
                 let cell = (i / screen.cols, i % screen.cols);
                 if source == Source::Poll {
-                    self.slow.entry(cell).or_default().push_back((now, norm(&screen.cells[i].ch).to_string()));
+                    let row_text = row_texts.entry(cell.0).or_insert_with(|| row_text(&screen, cell.0)).clone();
+                    self.slow.entry(cell).or_default().push_back((now, norm(&screen.cells[i].ch).to_string(), row_text));
                 }
                 if !track {
                     continue;
@@ -370,15 +391,18 @@ impl Tracker {
     fn slow_cells(&mut self, now: u64) -> BTreeMap<(usize, usize), f64> {
         let mut out = BTreeMap::new();
         self.slow.retain(|_, q| {
-            while q.front().is_some_and(|(t, _)| now.saturating_sub(*t) > SLOW_ANIM_WINDOW_MS) {
+            while q.front().is_some_and(|(t, _, _)| now.saturating_sub(*t) > SLOW_ANIM_WINDOW_MS) {
                 q.pop_front();
             }
             !q.is_empty()
         });
         for (cell, q) in &self.slow {
-            // A spinner or blink revisits glyphs; a counter or clock only moves on, and is reported as values.
-            let distinct = q.iter().map(|(_, v)| v.as_str()).collect::<BTreeSet<_>>().len();
-            if q.len() >= SLOW_ANIM_CHANGES && distinct < q.len() {
+            // A spinner or blink revisits glyphs AND its row cycles back to an earlier text; a
+            // counter or clock only moves on, its row keeps presenting new values, and is reported
+            // as values (a wrapping "NN%" counter revisits digit glyphs but never row texts).
+            let distinct = q.iter().map(|(_, v, _)| v.as_str()).collect::<BTreeSet<_>>().len();
+            let texts = q.iter().map(|(_, _, t)| t.as_str()).collect::<BTreeSet<_>>();
+            if q.len() >= SLOW_ANIM_CHANGES && distinct < q.len() && texts.len() < q.len() {
                 let span = (q.back().unwrap().0 - q.front().unwrap().0).max(1) as f64 / 1000.0;
                 out.insert(*cell, (q.len() - 1) as f64 / span);
             }
@@ -403,28 +427,53 @@ impl Tracker {
         for d in new {
             let t_ms = d.t / 1_000_000;
             self.known.retain(|_, a| now.saturating_sub(a.seen_ms) <= keep);
+            self.values.retain(|_, t| now.saturating_sub(*t) <= keep);
             // Rects the engine delivered as content. Changed cells before this delivery that it left out
             // were separated as animation; cells it covered are content.
             let rects: Vec<[usize; 4]> = d.items.iter().filter(|i| i.state != "motion").filter_map(|i| i.rect).collect();
             let whole_screen = d.items.iter().any(|i| i.state != "motion" && i.rect.is_none());
             let covered = |(r, c): (usize, usize)| whole_screen || rects.iter().any(|q| r >= q[0] && r <= q[2] && c >= q[1] && c <= q[3]);
+            // Cells the engine itself separated as motion: its motion items and its animation rects.
+            // A genuine spinner next to a counter stays an animation even on a row of delivered values.
+            let motion: BTreeSet<(usize, usize)> = d
+                .items
+                .iter()
+                .filter(|i| i.state == "motion")
+                .filter_map(|i| i.rect)
+                .chain(d.animations.iter().copied())
+                .flat_map(rect_cells)
+                .collect();
+            let row_delivered = |r: usize| whole_screen || rects.iter().any(|q| r >= q[0] && r <= q[2]);
+            // Cells covered by delivered changes are values, not animations: drop them from the
+            // animation book-keeping before the slow heuristic can claim them.
+            if let (Some(p), Some(c)) = (&self.reported, &self.cur) {
+                for cell in value_cells(p, c, &motion, row_delivered) {
+                    self.known.remove(&cell);
+                    self.unclaimed.remove(&cell);
+                    self.values.insert(cell, t_ms);
+                }
+            }
             let settled: Vec<(usize, usize)> = self.unclaimed.iter().filter(|(_, t)| **t <= t_ms).map(|(c, _)| *c).collect();
             for cell in settled {
                 let t = self.unclaimed.remove(&cell).unwrap_or(t_ms);
-                if covered(cell) {
+                if covered(cell) || self.value_fresh(now, &cell) {
                     self.known.remove(&cell);
                 } else {
                     self.known.insert(cell, Anim { hz: self.hist.get(&cell).and_then(rate), seen_ms: t });
                     self.last_anim_ms = Some(self.last_anim_ms.map_or(t, |x| x.max(t)));
                 }
             }
+            // The slow filter itself separates values from animations (a cell whose row keeps
+            // presenting new text values is a counter, never an animation), so it is not gated on
+            // value freshness here: a not-yet-claimed spinner's row is delivered as values until it
+            // is claimed, which would otherwise refresh its value stamp forever.
             for (cell, hz) in &slow {
                 self.known.entry(*cell).and_modify(|a| a.hz = Some(*hz)).or_insert(Anim { hz: Some(*hz), seen_ms: now });
                 self.last_anim_ms = Some(self.last_anim_ms.map_or(now, |x| x.max(now)));
             }
             let anim_cells: BTreeSet<(usize, usize)> = self.known.keys().copied().collect();
             let changes = match (&self.reported, &self.cur) {
-                (Some(p), Some(c)) => diff(p, c, &anim_cells, |r| whole_screen || rects.iter().any(|q| r >= q[0] && r <= q[2])),
+                (Some(p), Some(c)) => diff(p, c, &anim_cells, row_delivered),
                 _ => Vec::new(),
             };
             if !changes.is_empty() {
@@ -442,6 +491,11 @@ impl Tracker {
         }
         if self.facts.as_ref().is_some_and(|f| f.exited) {
             return State::Exited;
+        }
+        // Silence is never still (CONTRACT section 1): a run that has obtained no frame at all is
+        // blind from its first summary, never "still".
+        if self.last_frame_ms.is_none() {
+            return State::Blind;
         }
         if self.quiet_ms(now) >= self.blind_after_ms() {
             return State::Blind;
@@ -476,6 +530,11 @@ impl Tracker {
         let stale: Vec<((usize, usize), u64)> = self.unclaimed.iter().filter(|(_, t)| now.saturating_sub(**t) > margin).map(|(c, t)| (*c, *t)).collect();
         for (cell, t) in stale {
             self.unclaimed.remove(&cell);
+            // A cell delivered as a value is content, not an animation, however long it went
+            // undelivered by the engine before that.
+            if self.value_fresh(now, &cell) {
+                continue;
+            }
             self.known.insert(cell, Anim { hz: self.hist.get(&cell).and_then(rate), seen_ms: t });
             self.last_anim_ms = Some(self.last_anim_ms.map_or(t, |x| x.max(t)));
         }
@@ -568,6 +627,38 @@ impl Tracker {
 
 fn same_chars(a: &Screen, b: &Screen) -> bool {
     a.rows == b.rows && a.cols == b.cols && a.cells.iter().zip(&b.cells).all(|(x, y)| norm(&x.ch) == norm(&y.ch))
+}
+
+fn rect_cells(q: [usize; 4]) -> impl Iterator<Item = (usize, usize)> {
+    (q[0]..=q[2]).flat_map(move |row| (q[1]..=q[3]).map(move |col| (row, col)))
+}
+
+/// Cells whose change was delivered as content on a delivered row: changed, outside the footer, on
+/// a row the engine delivered, and not itself marked motion by the engine (a genuine spinner sharing
+/// a row with a delivered counter stays an animation).
+fn value_cells(
+    prev: &Screen,
+    cur: &Screen,
+    motion: &BTreeSet<(usize, usize)>,
+    row_delivered: impl Fn(usize) -> bool,
+) -> BTreeSet<(usize, usize)> {
+    let mut out = BTreeSet::new();
+    if prev.rows != cur.rows || prev.cols != cur.cols {
+        return out;
+    }
+    let rows_of = |s: &Screen| (0..s.rows).map(|r| row_text(s, r)).collect::<Vec<_>>();
+    let (pr, cr) = (rows_of(prev), rows_of(cur));
+    let limit = [footer_start(&pr), footer_start(&cr)].into_iter().flatten().min().unwrap_or(cur.rows);
+    for r in (0..limit).filter(|&r| row_delivered(r)) {
+        for c in 0..cur.cols {
+            let cell = (r, c);
+            if motion.contains(&cell) || norm(&prev.at(r, c).ch) == norm(&cur.at(r, c).ch) {
+                continue;
+            }
+            out.insert(cell);
+        }
+    }
+    out
 }
 
 /// Rows whose characters differ outside skip cells and outside the footer (typing in the input box and
@@ -703,7 +794,21 @@ pub fn once(cfg: Config) -> Result<(), String> {
     Ok(())
 }
 
-/// The long-running mode. Exits 0 on gone, SIGTERM, stdin EOF or max_ms (a final summary first).
+/// Whether stdin can meaningfully deliver an EOF that ends the watch: a pipe/FIFO or a socket.
+/// A closed /dev/null, a regular file or a tty reads EOF (or nothing) immediately, which must not
+/// end a bounded look before it began (real checks 2026-11-08: with stdin closed the run exited
+/// after ~5 ms with one frameless summary, --max-ms ignored).
+fn stdin_signals_eof() -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on our own file descriptor 0 with a valid, zeroed stat buffer.
+    if unsafe { libc::fstat(0, &mut st) } != 0 {
+        return false;
+    }
+    matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
+}
+
+/// The long-running mode. Exits 0 on gone, SIGTERM, stdin EOF (pipe/socket stdin only) or max_ms
+/// (a final summary first).
 pub fn run(cfg: Config, max_ms: Option<u64>) -> Result<(), String> {
     // SAFETY: the handler only stores to an atomic.
     unsafe {
@@ -711,7 +816,7 @@ pub fn run(cfg: Config, max_ms: Option<u64>) -> Result<(), String> {
         libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
     }
     let eof = std::sync::Arc::new(AtomicBool::new(false));
-    {
+    if stdin_signals_eof() {
         let eof = eof.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 256];
@@ -1080,12 +1185,85 @@ mod tests {
     #[test]
     fn never_a_frame_is_blind_with_null_ages() {
         let mut t = tracker();
-        assert_eq!(last(&t.tick(100))["state"], "still"); // not yet blind
+        // Silence is never still: with no frame at all the first summary is already blind.
+        let l = last(&t.tick(100));
+        assert_eq!(l["state"], "blind");
+        assert_eq!(l["blind_ms"], 100);
+        assert_eq!(l["source"], "none");
         let l = last(&t.tick(5200));
         assert_eq!(l["state"], "blind");
         assert!(l["still_ms"].is_null());
         assert!(l["last_frame_ms"].is_null());
         assert_eq!(l["source"], "none");
+    }
+
+    #[test]
+    fn a_failed_dump_in_once_mode_is_blind_not_still() {
+        // A tracker that never received a frame must not report stillness to the host.
+        let mut t = tracker();
+        let l = last(&[t.final_line(6000)]);
+        assert_eq!(l["state"], "blind");
+        assert_eq!(l["source"], "none");
+        assert!(l["lines"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_polled_counter_with_repeating_digits_is_values_never_animation() {
+        // A 10 Hz counter sampled at poll rate: its digit glyphs wrap around and repeat inside the
+        // slow-animation window, which must not make the counter an animation (real check (c)).
+        let mut t = tracker();
+        let mut texts: Vec<String> = Vec::new();
+        for i in 0..14u64 {
+            let now = i * 1500;
+            let pct = (i * 23) % 100;
+            t.frame(now, Source::Poll, &page(&format!("{pct}%"), "0"));
+            for l in t.tick(now + 400) {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                texts.extend(v["changes"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()));
+                assert!(v["animations"].as_array().unwrap().is_empty(), "{v}");
+                assert!(v["animation_hz"].is_null(), "{v}");
+            }
+        }
+        assert!(texts.iter().any(|x| x.starts_with("Progress: ")), "{texts:?}");
+        assert_eq!(t.state_at(21_500), State::Moving);
+        let v = t.summary(21_500, State::Moving);
+        assert!(v["animations"].as_array().unwrap().is_empty(), "{v}");
+        assert!(v["animation_hz"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn a_spinner_next_to_a_counter_splits_animation_from_values() {
+        // Spinner on its own content row, counter on the next row, both changing every poll: the
+        // spinner is an animation, the counter only successive values.
+        let page_sc = |spin: &str, pct: &str| format!("{spin} working
+Progress: {pct}
+
+
+
+
+
+
+");
+        let mut t = tracker();
+        let mut texts: Vec<String> = Vec::new();
+        for i in 0..14u64 {
+            let now = i * 1500;
+            let pct = format!("{}%", 40 + i);
+            t.frame(now, Source::Poll, &page_sc(SPIN[i as usize % 4], &pct));
+            for l in t.tick(now + 400) {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                texts.extend(v["changes"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()));
+                let anims = v["animations"].as_array().unwrap();
+                assert!(anims.iter().all(|a| a["row"] == 0), "{v}");
+            }
+        }
+        // The counter line arrives as values...
+        assert!(texts.iter().any(|x| x.starts_with("Progress: ")), "{texts:?}");
+        // ...and the spinner is an ongoing animation at the end, on the spinner's row only.
+        let v = t.summary(21_500, t.state_at(21_500));
+        let anims = v["animations"].as_array().unwrap();
+        assert!(!anims.is_empty(), "{v}");
+        assert!(anims.iter().all(|a| a["row"] == 0), "{v}");
     }
 
     #[test]

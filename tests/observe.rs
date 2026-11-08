@@ -48,6 +48,78 @@ fn ticker_session() -> Session {
     Session::start(&Spec::new(["sh", "-c", TICKER], 80, 20)).unwrap()
 }
 
+/// A 10 Hz "Progress: NN%" counter that wraps, so digit glyphs repeat (real check (c)).
+const PROGRESS: &str = "i=0; while :; do i=$((i+1)); printf '\rProgress: %d%%' $((i%100)); sleep 0.1; done";
+
+#[test]
+fn dev_null_stdin_runs_the_full_window_and_emits_frames() {
+    // A bounded look runs with stdin closed/null (the host spawns it with stdio ignore): the run
+    // must last --max-ms and report real frames, never one instant frameless summary.
+    let s = ticker_session();
+    s.until_visible("tick 2", Duration::from_secs(5)).unwrap();
+    let mut c = observe_cmd(&s.name, &s.pane.id, &["--max-ms", "2000"]);
+    c.stdin(Stdio::null());
+    let t = Instant::now();
+    let (lines, status) = parse_all(c.spawn().unwrap());
+    let wall = t.elapsed();
+    assert!(status.success());
+    assert!(wall >= Duration::from_millis(2000), "{wall:?}");
+    assert!(wall < Duration::from_millis(4500), "{wall:?}");
+    assert!(lines.iter().any(|l| l["tail_line"].as_str().is_some_and(|t| t.starts_with("tick "))), "{lines:?}");
+    assert!(lines.iter().all(|l| l["state"] != "blind"), "{lines:?}");
+}
+
+#[test]
+fn closed_pipe_stdin_stops_promptly() {
+    // EOF on a piped stdin still ends the run (host pipes may close early).
+    let s = ticker_session();
+    s.until_visible("tick 2", Duration::from_secs(5)).unwrap();
+    let mut child = observe_cmd(&s.name, &s.pane.id, &[]).spawn().unwrap();
+    drop(child.stdin.take());
+    let t = Instant::now();
+    let (lines, status) = parse_all(child);
+    assert!(status.success());
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(!lines.is_empty(), "no summary at all");
+}
+
+#[test]
+fn progress_counter_is_values_with_dev_null_stdin_and_no_animations() {
+    let s = Session::start(&Spec::new(["sh", "-c", PROGRESS], 80, 20)).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    let mut c = observe_cmd(&s.name, &s.pane.id, &["--max-ms", "8000"]);
+    c.stdin(Stdio::null());
+    let (lines, status) = parse_all(c.spawn().unwrap());
+    assert!(status.success());
+    let changes: Vec<String> = lines
+        .iter()
+        .flat_map(|l| l["changes"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()))
+        .collect();
+    assert!(changes.iter().any(|t| t.starts_with("Progress: ")), "{lines:?}");
+    assert!(lines.iter().all(|l| l["animations"].as_array().unwrap().is_empty()), "{lines:?}");
+    assert!(lines.iter().all(|l| l["animation_hz"].is_null()), "{lines:?}");
+    assert!(lines.iter().all(|l| l["state"] != "blind"), "{lines:?}");
+    eprintln!("PROGRESS {} lines; sample changes: {changes:?}", lines.len());
+}
+
+#[test]
+fn a_pane_with_no_frames_is_never_reported_still() {
+    // Silence is never still (CONTRACT section 1): a pane that yields no frame at all must not
+    // produce a "still" summary. (A pane missing from list-panes is gone; a listed pane whose
+    // dump fails is the blind case, covered by the tracker unit tests.)
+    let s = ticker_session();
+    let mut c = observe_cmd(&s.name, "terminal_98", &["--max-ms", "1500"]);
+    c.stdin(Stdio::null());
+    let (lines, status) = parse_all(c.spawn().unwrap());
+    assert!(status.success());
+    assert!(!lines.is_empty(), "{lines:?}");
+    assert!(lines.iter().all(|l| l["state"] != "still"), "{lines:?}");
+    // The pane is missing from list-panes: the final line is gone (the frameless-but-listed blind
+    // case is covered by the tracker unit tests).
+    assert_eq!(lines.last().unwrap()["state"], "gone");
+    eprintln!("FRAMELESS {}", lines.last().unwrap());
+}
+
 #[test]
 fn once_is_one_fast_line_with_facts_and_no_stillness_claim() {
     let s = ticker_session();
