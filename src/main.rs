@@ -147,6 +147,29 @@ enum Cmd {
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
     },
+    /// Compact NDJSON summaries of one pane's state (moving/animating/still/blind/exited/gone). Reads only.
+    Observe {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        pane: String,
+        #[arg(long, default_value_t = 2000)]
+        poll_ms: u64,
+        #[arg(long, default_value_t = 5000)]
+        heartbeat_ms: u64,
+        /// Content lines above the footer to include.
+        #[arg(long, default_value_t = 12)]
+        lines: usize,
+        /// One summary from dump-screen and list-panes, then exit.
+        #[arg(long)]
+        once: bool,
+        /// Exit 0 after this many ms, after a final summary.
+        #[arg(long)]
+        max_ms: Option<u64>,
+        /// Accepted for symmetry; the output is always NDJSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List visible Zellij panes (terminal and plugin).
     Panes {
         #[arg(long)]
@@ -337,6 +360,10 @@ fn run(cli: Cli) -> Result<(), String> {
             let result = jing_sight::act_at::act_at(session.as_deref(), &pane, row, col, key.as_deref(), from_row.zip(from_col).map(|(r,c)| [r,c]), step_row, step_col, timeout_ms)?;
             println!("{result}");
             if result["reason"].is_string() { Err("act-at refused; key not fired".into()) } else { Ok(()) }
+        }
+        Cmd::Observe { session, pane, poll_ms, heartbeat_ms, lines, once, max_ms, json: _ } => {
+            let cfg = jing_sight::observe::Config { session, pane, poll_ms: poll_ms.max(100), heartbeat_ms: heartbeat_ms.max(100), lines };
+            if once { jing_sight::observe::once(cfg) } else { jing_sight::observe::run(cfg, max_ms) }
         }
         Cmd::Panes { session, json } => {
             let panes = zellij::panes(session.as_deref())?;
