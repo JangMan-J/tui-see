@@ -5,6 +5,11 @@
 //! engine instead, and list-panes / list-tabs supply pane facts and the cursor. Nothing here writes an
 //! image, sends input or focuses anything.
 //!
+//! A summary carries `tail_line`/`lines` (content above the footer band) and, separately, `footer`: the
+//! non-blank lines of the footer band itself (input-box rules, prompt, status rows), which hosts match
+//! for per-harness idle/blocked markers. Footer lines never affect the state and never appear in
+//! `tail_line`/`lines`.
+//!
 //! [Tracker] is the pure core (injected clock in milliseconds); [run] and [once] do the I/O.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -26,6 +31,9 @@ pub const MAX_LINE_BYTES: usize = 4096;
 const MAX_TEXT_CHARS: usize = 200;
 const MAX_CHANGES: usize = 8;
 const MAX_ANIMATIONS: usize = 8;
+/// Footer lines in a summary: at most this many non-blank rows of the footer band (the bottom-most,
+/// where the status markers the host matches live), top to bottom.
+const MAX_FOOTER_LINES: usize = 4;
 /// Slow (poll-rate) animation filter: a cell that changed this often inside the window is an animation.
 const SLOW_ANIM_CHANGES: usize = 3;
 const SLOW_ANIM_WINDOW_MS: u64 = 10_000;
@@ -148,6 +156,20 @@ pub fn content_lines(screen: &Screen, max_lines: usize) -> (Option<String>, Vec<
         lines.drain(..lines.len() - max_lines);
     }
     (lines.last().cloned(), lines)
+}
+
+/// Non-blank lines of the footer band (the same band content_lines excludes), top to bottom, at most
+/// [MAX_FOOTER_LINES] (the bottom-most rows are kept; the status markers the host matches live there).
+/// Empty when there is no footer band (a dialog, a plain shell).
+pub fn footer_lines(screen: &Screen) -> Vec<String> {
+    let rows: Vec<String> = (0..screen.rows).map(|r| row_text(screen, r)).collect();
+    let Some(start) = footer_start(&rows) else { return Vec::new() };
+    let out: Vec<String> = rows[start..].iter().filter(|s| !s.trim().is_empty()).map(|s| clip(s, MAX_TEXT_CHARS)).collect();
+    if out.len() > MAX_FOOTER_LINES {
+        out[out.len() - MAX_FOOTER_LINES..].to_vec()
+    } else {
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -498,9 +520,12 @@ impl Tracker {
 
     pub fn summary(&self, now: u64, state: State) -> Value {
         let wall = |t: u64| self.wall0_ms + t.saturating_sub(self.start_ms);
-        let (tail, lines) = match &self.cur {
-            Some(s) => content_lines(s, self.cfg.lines),
-            None => (None, Vec::new()),
+        let (tail, lines, footer) = match &self.cur {
+            Some(s) => {
+                let (tail, lines) = content_lines(s, self.cfg.lines);
+                (tail, lines, footer_lines(s))
+            }
+            None => (None, Vec::new(), Vec::new()),
         };
         let win = self.window_ms();
         // Ongoing animations, one entry per row (its leftmost cell).
@@ -532,6 +557,7 @@ impl Tracker {
             "cursor": f.and_then(|f| f.cursor).map(|(r, c)| json!([r, c])),
             "tail_line": tail,
             "lines": lines,
+            "footer": footer,
             "pane_facts": f.map(|f| json!({
                 "exited": f.exited, "exit_status": f.exit_status, "command": f.command, "title": f.title,
                 "tab": f.tab, "tab_active": f.tab_active, "rows": f.rows, "cols": f.cols, "is_plugin": f.is_plugin,
@@ -582,6 +608,11 @@ fn fit(mut v: Value) -> String {
     }
     while size(&v) > MAX_LINE_BYTES && v["lines"].as_array().is_some_and(|a| a.len() > 1) {
         v["lines"].as_array_mut().unwrap().remove(0);
+    }
+    // The footer outranks the older `lines` (dropped above) and is outranked by tail_line: it is
+    // dropped top-first before the tail_line is ever clipped.
+    while size(&v) > MAX_LINE_BYTES && v["footer"].as_array().is_some_and(|a| !a.is_empty()) {
+        v["footer"].as_array_mut().unwrap().remove(0);
     }
     if size(&v) > MAX_LINE_BYTES {
         if let Some(t) = v["tail_line"].as_str() {
@@ -768,6 +799,10 @@ mod tests {
         content_lines(&screen(text), 12)
     }
 
+    fn footer(text: &str) -> Vec<String> {
+        footer_lines(&screen(text))
+    }
+
     const PI: &str = include_str!("../tests/data/observe/pi-idle.ansi");
     const KIMI: &str = include_str!("../tests/data/observe/kimi-idle.ansi");
     const CODEX: &str = include_str!("../tests/data/observe/codex-idle.ansi");
@@ -775,11 +810,16 @@ mod tests {
     const CLAUDE_IDLE: &str = include_str!("../tests/data/observe/claude-bypass-idle.synthetic.ansi");
 
     #[test]
-    fn pi_statusline_is_never_the_tail() {
+    fn pi_statusline_is_never_the_tail_and_is_the_footer() {
         let (t, lines) = tail(PI);
         let t = t.unwrap();
         assert!(t.contains("playback") || t.contains("bridge"), "{t}");
         assert!(!lines.iter().any(|l| l.contains("[░") || l.contains("Muse Wonder") || l.starts_with(" /tmp") || l.trim_start().starts_with("/tmp [")), "{lines:?}");
+        let f = footer(PI);
+        assert_eq!(f.len(), 4, "{f:?}");
+        assert!(f[0].contains("Muse Wonder Full"), "{f:?}");
+        assert!(f.last().unwrap().contains("/tmp [") && f.last().unwrap().contains("0.0%/1.0M"), "{f:?}");
+        assert!(!t.contains("/tmp ["), "{t}");
     }
 
     #[test]
@@ -788,6 +828,10 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("No session yet — one will be created on your first message.")), "{lines:?}");
         assert!(t.unwrap().contains("No session yet"));
         assert!(!lines.iter().any(|l| l.contains("/model: switch model") || l.contains("context:")), "{lines:?}");
+        let f = footer(KIMI);
+        assert!(f.iter().any(|l| l.contains("/model: switch model")), "{f:?}");
+        assert!(f.iter().any(|l| l.contains("context: 0%")), "{f:?}");
+        assert!(!f.iter().any(|l| l.contains("No session yet")), "{f:?}");
     }
 
     #[test]
@@ -795,6 +839,11 @@ mod tests {
         let (t, lines) = tail(CODEX);
         assert!(t.unwrap().contains("/review - review any changes"));
         assert!(!lines.iter().any(|l| l.contains("Ask Codex") || l.contains("for shortcuts") || l.contains("GPT-")), "{lines:?}");
+        let f = footer(CODEX);
+        assert_eq!(f.len(), 3, "{f:?}");
+        assert!(f[0].contains("Ask Codex"), "{f:?}");
+        assert!(f[1].contains("GPT-"), "{f:?}");
+        assert!(f[2].contains("? for shortcuts"), "{f:?}");
     }
 
     #[test]
@@ -802,6 +851,9 @@ mod tests {
         let (t, lines) = tail(CLAUDE_IDLE);
         assert_eq!(t.as_deref(), Some("✻ Brewed for 4m 51s"));
         assert!(!lines.iter().any(|l| l.contains("bypass permissions") || l.contains("draft")), "{lines:?}");
+        let f = footer(CLAUDE_IDLE);
+        assert!(f.iter().any(|l| l.contains("❯ draft")), "{f:?}");
+        assert!(f.iter().any(|l| l.contains("bypass permissions")), "{f:?}");
     }
 
     #[test]
@@ -809,6 +861,8 @@ mod tests {
         let (t, lines) = tail(CLAUDE_DIALOG);
         assert_eq!(t.as_deref(), Some(" Enter to confirm · Esc to cancel"));
         assert!(lines.iter().any(|l| l.contains("Yes, I trust this folder")));
+        // A dialog has no footer band: the footer is empty and nothing was taken from the content.
+        assert!(footer(CLAUDE_DIALOG).is_empty());
     }
 
     #[test]
@@ -818,6 +872,71 @@ mod tests {
         let (_, lines) = content_lines(&screen(&text), 5);
         assert_eq!(lines.len(), 5);
         assert!(lines.iter().all(|l| l.chars().count() <= 200));
+    }
+
+    #[test]
+    fn footer_is_bounded_to_four_rows_of_at_most_200_chars() {
+        let long = "x".repeat(300);
+        let mut text = (0..30).map(|i| format!("{i} work line")).collect::<Vec<_>>().join("\n");
+        // A footer band of six rows under the input-box rule: the bottom-most four survive, top to
+        // bottom, each clipped to 200 chars.
+        text.push_str(&format!("\n{}\n", "\u{2500}".repeat(100)));
+        for i in 0..6 {
+            text.push_str(&format!("\nfooter row {i} {long}"));
+        }
+        let n = text.lines().count();
+        let f = footer_lines(&Screen::from_ansi_rows(&text, 400, n));
+        assert_eq!(f.len(), MAX_FOOTER_LINES, "{f:?}");
+        assert_eq!(f[0], format!("footer row 2 {}", "x".repeat(187)));
+        assert!(f.last().unwrap().starts_with("footer row 5 "));
+        assert!(f.iter().all(|l| l.chars().count() <= 200));
+    }
+
+    #[test]
+    fn the_summary_carries_the_footer_which_the_tail_excludes() {
+        let mut c = cfg();
+        let mut f = facts(false);
+        f.rows = 40;
+        f.cols = 100;
+        c.lines = 12;
+        let mut t = Tracker::new(c, 0, 0);
+        t.facts(f);
+        t.frame(100, Source::Poll, PI);
+        let v = t.summary(100, State::Still);
+        let footer = v["footer"].as_array().expect("footer array");
+        assert!(!footer.is_empty(), "{v}");
+        assert!(footer.iter().any(|l| l.as_str().unwrap().contains("/tmp [")), "{footer:?}");
+        assert!(!v["tail_line"].as_str().unwrap_or_default().contains("/tmp ["));
+        assert!(!v["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("/tmp [")), "{v}");
+    }
+
+    #[test]
+    fn an_oversized_line_drops_older_lines_then_footer_and_never_the_tail_while_those_last() {
+        let big = |n: usize| "x".repeat(n);
+        // Older lines go first; footer entries are kept longer.
+        let v: Value = serde_json::from_str(&fit(json!({
+            "tail_line": big(80), "changes": [],
+            "lines": [big(1800), big(1800), big(1800)],
+            "footer": [big(300), big(300), big(300)],
+        }))).unwrap();
+        assert_eq!(v["lines"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["footer"].as_array().unwrap().len(), 3, "{v}");
+        // With the lines gone, footer entries are dropped top-first while the tail_line stays intact.
+        let v: Value = serde_json::from_str(&fit(json!({
+            "tail_line": big(80), "changes": [], "lines": [],
+            "footer": [big(1500), big(1500), big(1500)],
+        }))).unwrap();
+        assert_eq!(v["footer"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["footer"].as_array().unwrap()[0], json!(big(1500)));
+        assert_eq!(v["tail_line"].as_str().unwrap(), big(80));
+        // Last resort: the footer is emptied before the tail_line is clipped.
+        let v: Value = serde_json::from_str(&fit(json!({
+            "tail_line": big(4500), "changes": [], "lines": [big(1500)],
+            "footer": [big(1500), big(1500)],
+        }))).unwrap();
+        assert!(v["footer"].as_array().unwrap().is_empty(), "{v}");
+        assert!(v["tail_line"].as_str().unwrap().chars().count() <= 100, "{v}");
+        assert!(v.to_string().len() <= MAX_LINE_BYTES);
     }
 
     // ---- tracker -------------------------------------------------------------------------

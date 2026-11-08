@@ -67,6 +67,7 @@ fn once_is_one_fast_line_with_facts_and_no_stillness_claim() {
     assert!(v["tail_line"].as_str().unwrap().starts_with("tick "), "{v}");
     assert_eq!(v["pane_facts"]["rows"], 20);
     assert!(v["cursor"].is_array());
+    assert!(v["footer"].as_array().is_some(), "{v}");
     eprintln!("ONCE {wall:?} {} bytes: {}", v.to_string().len(), v);
 }
 
