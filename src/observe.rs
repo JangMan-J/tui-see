@@ -1,0 +1,998 @@
+//! Observe: a compact, bounded NDJSON view of one pane's state (CONTRACT section 1).
+//!
+//! One process per triggered look. The Zellij subscribe stream feeds the watch engine with the named
+//! combo "preset"; when the stream is silent for --poll-ms one dump-screen is fed to the same
+//! engine instead, and list-panes / list-tabs supply pane facts and the cursor. Nothing here writes an
+//! image, sends input or focuses anything.
+//!
+//! [Tracker] is the pure core (injected clock in milliseconds); [run] and [once] do the I/O.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::frames::{self, Subscriber};
+use crate::screen::Screen;
+use crate::watch::combo;
+use crate::watch::engine::{Delivery, Engine, Frame};
+use crate::zellij;
+
+/// A summary line never exceeds this many bytes.
+pub const MAX_LINE_BYTES: usize = 4096;
+const MAX_TEXT_CHARS: usize = 200;
+const MAX_CHANGES: usize = 8;
+const MAX_ANIMATIONS: usize = 8;
+/// Slow (poll-rate) animation filter: a cell that changed this often inside the window is an animation.
+const SLOW_ANIM_CHANGES: usize = 3;
+const SLOW_ANIM_WINDOW_MS: u64 = 10_000;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub session: String,
+    pub pane: String,
+    pub poll_ms: u64,
+    pub heartbeat_ms: u64,
+    pub lines: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Stream,
+    Poll,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    pub exited: bool,
+    pub exit_status: Option<i64>,
+    pub command: Option<String>,
+    pub title: String,
+    pub tab: String,
+    pub tab_active: bool,
+    pub rows: usize,
+    pub cols: usize,
+    pub is_plugin: bool,
+    pub cursor: Option<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Moving,
+    Animating,
+    Still,
+    Blind,
+    Exited,
+    Gone,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Moving => "moving",
+            State::Animating => "animating",
+            State::Still => "still",
+            State::Blind => "blind",
+            State::Exited => "exited",
+            State::Gone => "gone",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Change {
+    row: usize,
+    text: String,
+    was: String,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Footer / content lines
+// ---------------------------------------------------------------------------------------------
+
+fn row_text(s: &Screen, r: usize) -> String {
+    if s.cols == 0 {
+        return String::new();
+    }
+    s.text(r, 0, s.cols - 1).trim_end().to_string()
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let t = s.trim_end();
+    if t.chars().count() <= max { t.to_string() } else { t.chars().take(max).collect() }
+}
+
+const RULE_CHARS: &str = "─━═╌╍┄┅┈┉╭╮╰╯";
+
+/// A horizontal rule or box border (possibly with a short title inside): at least 12 rule characters
+/// making up most of the row's non-blank characters.
+fn is_rule(row: &str) -> bool {
+    let (mut rule, mut other) = (0usize, 0usize);
+    for ch in row.chars().filter(|c| !c.is_whitespace()) {
+        if RULE_CHARS.contains(ch) { rule += 1 } else { other += 1 }
+    }
+    rule >= 12 && rule * 10 >= (rule + other) * 6
+}
+
+/// First row of the footer: the bottom static band at and below the last input box / rule. None when
+/// the screen has no such band (a dialog, a plain shell).
+pub fn footer_start(rows: &[String]) -> Option<usize> {
+    let n = rows.len();
+    let near = n.saturating_sub(14);
+    // Rule-bounded input box (Pi, Claude, Kimi): the last rule, and the rule that opens the box above it.
+    if let Some(l) = (near..n).rev().find(|&r| is_rule(&rows[r])) {
+        let upper = (l.saturating_sub(10)..l).rev().find(|&r| is_rule(&rows[r]));
+        return Some(upper.unwrap_or(l));
+    }
+    // Codex: a prompt line with a few lines of status below it.
+    // A selection list ("› 1. Yes" followed by more options) is a dialog, not a prompt: the row below
+    // the prompt is blank.
+    let is_prompt = |r: usize| {
+        let t = rows[r].trim_start();
+        t.starts_with('›') && rows.get(r + 1).is_none_or(|s| s.trim().is_empty())
+    };
+    let below_non_blank = |r: usize| rows[r + 1..].iter().filter(|s| !s.trim().is_empty()).count();
+    (n.saturating_sub(8)..n).rev().find(|&r| is_prompt(r) && below_non_blank(r) <= 4)
+}
+
+/// (tail_line, lines): content lines above the footer, oldest first, blank lines skipped, each
+/// clipped and right-trimmed. Never the footer itself.
+pub fn content_lines(screen: &Screen, max_lines: usize) -> (Option<String>, Vec<String>) {
+    let rows: Vec<String> = (0..screen.rows).map(|r| row_text(screen, r)).collect();
+    let end = footer_start(&rows).unwrap_or(rows.len());
+    let mut lines: Vec<String> = rows[..end].iter().filter(|s| !s.trim().is_empty()).map(|s| clip(s, MAX_TEXT_CHARS)).collect();
+    if lines.len() > max_lines {
+        lines.drain(..lines.len() - max_lines);
+    }
+    (lines.last().cloned(), lines)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tracker
+// ---------------------------------------------------------------------------------------------
+
+/// A cell the separator recognised as an animation; kept alive while it keeps changing.
+#[derive(Clone, Debug)]
+struct Anim {
+    hz: Option<f64>,
+    seen_ms: u64,
+}
+
+pub struct Tracker {
+    cfg: Config,
+    wall0_ms: u64,
+    start_ms: u64,
+    engine: Option<Engine>,
+    dims: (usize, usize),
+    seq: u64,
+    delivered: usize,
+    cur: Option<Screen>,
+    reported: Option<Screen>,
+    last_frame_ms: Option<u64>,
+    source: Option<Source>,
+    baseline_ms: Option<u64>,
+    last_change_ms: Option<u64>,
+    last_anim_ms: Option<u64>,
+    known: BTreeMap<(usize, usize), Anim>,
+    pending: Vec<Change>,
+    dirty: bool,
+    facts: Option<Facts>,
+    gone: bool,
+    slow: BTreeMap<(usize, usize), VecDeque<(u64, String)>>,
+    last_emit_ms: Option<u64>,
+    last_state: Option<State>,
+    pub done: bool,
+}
+
+fn parse_hz(text: &str) -> Option<f64> {
+    let head = text.split(" Hz").next()?;
+    if head.len() == text.len() {
+        return None;
+    }
+    head.rsplit(' ').next()?.parse().ok()
+}
+
+fn norm(ch: &str) -> &str {
+    if ch == " " { "" } else { ch }
+}
+
+impl Tracker {
+    pub fn new(cfg: Config, wall0_ms: u64, now_ms: u64) -> Tracker {
+        Tracker {
+            cfg,
+            wall0_ms,
+            start_ms: now_ms,
+            engine: None,
+            dims: (0, 0),
+            seq: 0,
+            delivered: 0,
+            cur: None,
+            reported: None,
+            last_frame_ms: None,
+            source: None,
+            baseline_ms: None,
+            last_change_ms: None,
+            last_anim_ms: None,
+            known: BTreeMap::new(),
+            pending: Vec::new(),
+            dirty: false,
+            facts: None,
+            gone: false,
+            slow: BTreeMap::new(),
+            last_emit_ms: None,
+            last_state: None,
+            done: false,
+        }
+    }
+
+    fn window_ms(&self) -> u64 {
+        2000.max(self.cfg.poll_ms + 250)
+    }
+
+    fn blind_after_ms(&self) -> u64 {
+        (2 * self.cfg.poll_ms).max(5000)
+    }
+
+    pub fn facts(&mut self, f: Facts) {
+        self.facts = Some(f);
+    }
+
+    pub fn mark_gone(&mut self) {
+        self.gone = true;
+    }
+
+    /// Milliseconds timestamp at which the engine wants to run next, if it armed a wake.
+    pub fn next_wake_ms(&self) -> Option<u64> {
+        self.engine.as_ref().and_then(|e| e.wake_t).map(|ns| ns / 1_000_000)
+    }
+
+    /// Time since the newest frame of either source (or since start when none).
+    pub fn quiet_ms(&self, now: u64) -> u64 {
+        now.saturating_sub(self.last_frame_ms.unwrap_or(self.start_ms))
+    }
+
+    pub fn have_frame(&self) -> bool {
+        self.last_frame_ms.is_some()
+    }
+
+    fn new_engine(&mut self, cols: usize, rows: usize) -> Result<(), String> {
+        let slots = combo::load("preset", Path::new("/nonexistent-entrants"), &std::env::temp_dir())?;
+        let mut e = Engine::new(slots, &self.cfg.pane, json!({"fg": "#cccccc", "bg": "#1c1c1e"}), 1, "live", cols, rows);
+        e.start("cells")?;
+        self.engine = Some(e);
+        self.dims = (cols, rows);
+        self.reported = None;
+        self.delivered = 0;
+        Ok(())
+    }
+
+    /// Feed one frame (ANSI viewport text). Returns true when it differs from the previous frame.
+    pub fn frame(&mut self, now: u64, source: Source, text: &str) -> bool {
+        let (cols, rows) = match &self.facts {
+            Some(f) if f.cols > 0 && f.rows > 0 => (f.cols, f.rows),
+            _ => (text.lines().map(|l| l.chars().count()).max().unwrap_or(80).max(20), text.lines().count().max(1)),
+        };
+        let screen = Screen::from_ansi_rows(text, cols, rows);
+        if self.engine.is_none() || self.dims != (cols, rows) {
+            if self.new_engine(cols, rows).is_err() {
+                return false;
+            }
+            self.cur = None;
+        }
+        let differs = self.cur.as_ref().is_none_or(|p| !same_chars(p, &screen));
+        if let Some(prev) = self.cur.as_ref().filter(|p| p.rows == screen.rows && p.cols == screen.cols) {
+            for (i, (a, b)) in prev.cells.iter().zip(&screen.cells).enumerate() {
+                if norm(&a.ch) != norm(&b.ch) {
+                    let cell = (i / screen.cols, i % screen.cols);
+                    if source == Source::Poll {
+                        self.slow.entry(cell).or_default().push_back((now, norm(&b.ch).to_string()));
+                    }
+                    // A recognised animation cell that changed again is still ongoing.
+                    if let Some(a) = self.known.get_mut(&cell) {
+                        a.seen_ms = now;
+                        self.last_anim_ms = Some(now);
+                    }
+                }
+            }
+        }
+        let t = now * 1_000_000 + 1;
+        let json = json!({"seq": self.seq, "t": t, "cols": cols, "rows": rows, "cursor": null});
+        let frame = Frame { seq: self.seq, t, screen: screen.clone(), json };
+        self.seq += 1;
+        let eng = self.engine.as_mut().unwrap();
+        if self.cur.is_none() {
+            eng.reset(t, "start", cols, rows);
+            eng.prime(frame);
+            self.reported = Some(screen.clone());
+            self.baseline_ms = Some(now);
+            self.last_change_ms = Some(now);
+        } else {
+            eng.frame(frame);
+        }
+        self.cur = Some(screen);
+        self.last_frame_ms = Some(now);
+        self.source = Some(source);
+        differs
+    }
+
+    fn slow_cells(&mut self, now: u64) -> BTreeMap<(usize, usize), f64> {
+        let mut out = BTreeMap::new();
+        self.slow.retain(|_, q| {
+            while q.front().is_some_and(|(t, _)| now.saturating_sub(*t) > SLOW_ANIM_WINDOW_MS) {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        for (cell, q) in &self.slow {
+            // A spinner or blink revisits glyphs; a counter or clock only moves on, and is reported as values.
+            let distinct = q.iter().map(|(_, v)| v.as_str()).collect::<BTreeSet<_>>().len();
+            if q.len() >= SLOW_ANIM_CHANGES && distinct < q.len() {
+                let span = (q.back().unwrap().0 - q.front().unwrap().0).max(1) as f64 / 1000.0;
+                out.insert(*cell, (q.len() - 1) as f64 / span);
+            }
+        }
+        out
+    }
+
+    fn absorb(&mut self, now: u64) {
+        let Some(eng) = self.engine.as_mut() else { return };
+        let new: Vec<Delivery> = eng.deliveries[self.delivered..].to_vec();
+        self.delivered = eng.deliveries.len();
+        // Bound memory: keep delivery headers only.
+        for d in eng.deliveries.iter_mut() {
+            d.subframe_motion = Value::Null;
+            d.velocity = Value::Null;
+        }
+        if new.is_empty() {
+            return;
+        }
+        let slow = self.slow_cells(now);
+        let keep = SLOW_ANIM_WINDOW_MS.max(2 * self.cfg.poll_ms);
+        for d in new {
+            let t_ms = d.t / 1_000_000;
+            self.known.retain(|_, a| now.saturating_sub(a.seen_ms) <= keep);
+            for rect in &d.animations {
+                let hz = d.items.iter().find(|i| i.state == "motion" && i.rect == Some(*rect)).and_then(|i| parse_hz(&i.text));
+                for r in rect[0]..=rect[2] {
+                    for c in rect[1]..=rect[3] {
+                        self.known.insert((r, c), Anim { hz, seen_ms: t_ms });
+                    }
+                }
+                self.last_anim_ms = Some(self.last_anim_ms.map_or(t_ms, |x| x.max(t_ms)));
+            }
+            for (cell, hz) in &slow {
+                self.known.entry(*cell).and_modify(|a| a.hz = Some(*hz)).or_insert(Anim { hz: Some(*hz), seen_ms: now });
+                self.last_anim_ms = Some(self.last_anim_ms.map_or(now, |x| x.max(now)));
+            }
+            let anim_cells: BTreeSet<(usize, usize)> = self.known.keys().copied().collect();
+            let changes = match (&self.reported, &self.cur) {
+                (Some(p), Some(c)) => diff(p, c, &anim_cells),
+                _ => Vec::new(),
+            };
+            if !changes.is_empty() {
+                self.last_change_ms = Some(t_ms);
+                self.pending.extend(changes);
+                self.dirty = true;
+            }
+            self.reported = self.cur.clone();
+        }
+    }
+
+    fn state_at(&self, now: u64) -> State {
+        if self.gone {
+            return State::Gone;
+        }
+        if self.facts.as_ref().is_some_and(|f| f.exited) {
+            return State::Exited;
+        }
+        if self.quiet_ms(now) >= self.blind_after_ms() {
+            return State::Blind;
+        }
+        let win = self.window_ms();
+        let recent = |t: Option<u64>| t.is_some_and(|t| now.saturating_sub(t) < win);
+        // The first frame is a baseline, not a change.
+        if self.last_change_ms != self.baseline_ms && recent(self.last_change_ms) {
+            State::Moving
+        } else if recent(self.last_anim_ms) {
+            State::Animating
+        } else {
+            State::Still
+        }
+    }
+
+    fn advance(&mut self, now: u64) {
+        let ns = now * 1_000_000;
+        if let Some(e) = self.engine.as_mut() {
+            while e.wake_t.is_some_and(|w| w <= ns) {
+                e.run_wake_due(ns);
+            }
+        }
+        self.absorb(now);
+    }
+
+    /// Advance the engine to now and return the summary lines due (state change, settled significant
+    /// change, heartbeat, or the final gone line).
+    pub fn tick(&mut self, now: u64) -> Vec<String> {
+        if self.done {
+            return Vec::new();
+        }
+        self.advance(now);
+        let state = self.state_at(now);
+        let due = self.last_state != Some(state)
+            || self.dirty
+            || self.last_emit_ms.is_none_or(|t| now.saturating_sub(t) >= self.cfg.heartbeat_ms);
+        let mut out = Vec::new();
+        if due {
+            out.push(self.emit(now, state));
+        }
+        if state == State::Gone {
+            self.done = true;
+        }
+        out
+    }
+
+    /// One summary now, regardless of schedule (the final line of a bounded run).
+    pub fn final_line(&mut self, now: u64) -> String {
+        self.advance(now);
+        let state = self.state_at(now);
+        self.emit(now, state)
+    }
+
+    fn emit(&mut self, now: u64, state: State) -> String {
+        let v = self.summary(now, state);
+        self.last_emit_ms = Some(now);
+        self.last_state = Some(state);
+        self.dirty = false;
+        self.pending.clear();
+        fit(v)
+    }
+
+    pub fn summary(&self, now: u64, state: State) -> Value {
+        let wall = |t: u64| self.wall0_ms + t.saturating_sub(self.start_ms);
+        let (tail, lines) = match &self.cur {
+            Some(s) => content_lines(s, self.cfg.lines),
+            None => (None, Vec::new()),
+        };
+        let win = self.window_ms();
+        // Ongoing animations, one entry per row (its leftmost cell).
+        let mut live_anims: Vec<(usize, usize, Option<f64>)> = Vec::new();
+        for ((r, c), a) in &self.known {
+            if now.saturating_sub(a.seen_ms) < win && !live_anims.iter().any(|(lr, _, _)| lr == r) {
+                live_anims.push((*r, *c, a.hz));
+            }
+        }
+        let round = |h: f64| (h * 10.0).round() / 10.0;
+        let hz = live_anims.iter().filter_map(|a| a.2).fold(None, |m: Option<f64>, h| Some(m.map_or(h, |x| x.max(h))));
+        let blind_ms = if state == State::Blind { self.quiet_ms(now) } else { 0 };
+        let changes: Vec<Value> = self.pending.iter().take(MAX_CHANGES).map(|c| json!({"row": c.row, "text": clip(&c.text, MAX_TEXT_CHARS), "was": clip(&c.was, MAX_TEXT_CHARS)})).collect();
+        let f = self.facts.as_ref();
+        json!({
+            "v": 1,
+            "session": self.cfg.session,
+            "pane": self.cfg.pane,
+            "t_ms": wall(now),
+            "state": state.as_str(),
+            "source": match self.source { Some(Source::Stream) => "stream", Some(Source::Poll) => "poll", None => "none" },
+            "still_ms": self.last_change_ms.map(|t| now.saturating_sub(t)),
+            "last_change_ms": self.last_change_ms.map(wall),
+            "last_frame_ms": self.last_frame_ms.map(wall),
+            "blind_ms": blind_ms,
+            "animation_hz": hz.map(round),
+            "animations": live_anims.iter().take(MAX_ANIMATIONS).map(|(r, c, h)| json!({"row": r, "col": c, "hz": h.map(round)})).collect::<Vec<_>>(),
+            "changes": changes,
+            "cursor": f.and_then(|f| f.cursor).map(|(r, c)| json!([r, c])),
+            "tail_line": tail,
+            "lines": lines,
+            "pane_facts": f.map(|f| json!({
+                "exited": f.exited, "exit_status": f.exit_status, "command": f.command, "title": f.title,
+                "tab": f.tab, "tab_active": f.tab_active, "rows": f.rows, "cols": f.cols, "is_plugin": f.is_plugin,
+            })),
+        })
+    }
+}
+
+fn same_chars(a: &Screen, b: &Screen) -> bool {
+    a.rows == b.rows && a.cols == b.cols && a.cells.iter().zip(&b.cells).all(|(x, y)| norm(&x.ch) == norm(&y.ch))
+}
+
+/// Rows whose characters differ outside skip cells and outside the footer (typing in the input box and
+/// statusline counters are not content movement).
+fn diff(prev: &Screen, cur: &Screen, skip: &BTreeSet<(usize, usize)>) -> Vec<Change> {
+    if prev.rows != cur.rows || prev.cols != cur.cols {
+        return Vec::new();
+    }
+    let rows_of = |s: &Screen| (0..s.rows).map(|r| row_text(s, r)).collect::<Vec<_>>();
+    let (pr, cr) = (rows_of(prev), rows_of(cur));
+    let limit = [footer_start(&pr), footer_start(&cr)].into_iter().flatten().min().unwrap_or(cur.rows);
+    let mut out = Vec::new();
+    for r in 0..limit {
+        let changed = (0..cur.cols).any(|c| !skip.contains(&(r, c)) && norm(&prev.at(r, c).ch) != norm(&cur.at(r, c).ch));
+        if changed {
+            out.push(Change { row: r, text: cr[r].clone(), was: pr[r].clone() });
+        }
+    }
+    out
+}
+
+/// Serialise within [MAX_LINE_BYTES], shedding the least valuable parts first.
+fn fit(mut v: Value) -> String {
+    let size = |v: &Value| v.to_string().len();
+    if size(&v) <= MAX_LINE_BYTES {
+        return v.to_string();
+    }
+    if let Some(a) = v["changes"].as_array_mut() {
+        for c in a {
+            for k in ["text", "was"] {
+                let t = clip(c[k].as_str().unwrap_or(""), 80);
+                c[k] = json!(t);
+            }
+        }
+    }
+    while size(&v) > MAX_LINE_BYTES && v["changes"].as_array().is_some_and(|a| !a.is_empty()) {
+        v["changes"].as_array_mut().unwrap().pop();
+    }
+    while size(&v) > MAX_LINE_BYTES && v["lines"].as_array().is_some_and(|a| a.len() > 1) {
+        v["lines"].as_array_mut().unwrap().remove(0);
+    }
+    if size(&v) > MAX_LINE_BYTES {
+        if let Some(t) = v["tail_line"].as_str() {
+            v["tail_line"] = json!(clip(t, 100));
+        }
+        v["lines"] = json!([]);
+        if v["pane_facts"].is_object() {
+            v["pane_facts"]["title"] = json!("");
+        }
+    }
+    v.to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// I/O
+// ---------------------------------------------------------------------------------------------
+
+static TERM: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_term(_: libc::c_int) {
+    TERM.store(true, Ordering::SeqCst);
+}
+
+/// Ok(None) means the pane is not listed (gone); Err means the read failed.
+pub fn read_facts(session: &str, pane: &str) -> Result<Option<Facts>, String> {
+    let raw = zellij::zellij(Some(session), &["action", "list-panes", "--all", "--json"])?;
+    let tabs = zellij::zellij(Some(session), &["action", "list-tabs", "--json"]).ok();
+    parse_facts(&raw, tabs.as_deref(), pane)
+}
+
+pub fn parse_facts(raw_panes: &str, raw_tabs: Option<&str>, pane: &str) -> Result<Option<Facts>, String> {
+    let id = zellij::normalize(pane);
+    let panes = zellij::parse_panes(raw_panes, None)?;
+    let values: Vec<Value> = serde_json::from_str(raw_panes).map_err(|e| e.to_string())?;
+    let Some(i) = panes.iter().position(|p| p.id == id && !p.is_suppressed) else { return Ok(None) };
+    let (p, v) = (&panes[i], &values[i]);
+    let tab_id = v.get("tab_id").and_then(Value::as_u64);
+    let tab_active = raw_tabs
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(t).ok())
+        .and_then(|tabs| tabs.into_iter().find(|t| t.get("tab_id").and_then(Value::as_u64) == tab_id).map(|t| t["active"].as_bool().unwrap_or(false)))
+        .unwrap_or(false);
+    Ok(Some(Facts {
+        exited: p.exited,
+        exit_status: v.get("exit_status").and_then(Value::as_i64),
+        command: p.command.clone(),
+        title: clip(&p.title, 100),
+        tab: clip(&p.tab, 100),
+        tab_active,
+        rows: p.rows,
+        cols: p.cols,
+        is_plugin: p.is_plugin,
+        cursor: p.cursor,
+    }))
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn write_line(line: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{line}").and_then(|_| out.flush()).is_ok()
+}
+
+/// --once: dump-screen, list-panes and list-tabs in parallel; one summary.
+pub fn once(cfg: Config) -> Result<(), String> {
+    let t0 = Instant::now();
+    let (dump, facts) = std::thread::scope(|s| {
+        let d = s.spawn(|| zellij::dump(Some(&cfg.session), &cfg.pane));
+        let f = s.spawn(|| read_facts(&cfg.session, &cfg.pane));
+        (d.join().unwrap(), f.join().unwrap())
+    });
+    let mut tr = Tracker::new(cfg, wall_ms(), 0);
+    let now = t0.elapsed().as_millis() as u64;
+    match facts {
+        Ok(Some(f)) => tr.facts(f),
+        Ok(None) => tr.mark_gone(),
+        Err(_) => {}
+    }
+    if let Ok(text) = dump {
+        tr.frame(now, Source::Poll, &text);
+    }
+    let mut v: Value = serde_json::from_str(&tr.final_line(now)).map_err(|e| e.to_string())?;
+    // A single frame has no change history: still_ms and last_change_ms are unknown, not zero.
+    v["still_ms"] = Value::Null;
+    v["last_change_ms"] = Value::Null;
+    write_line(&fit(v));
+    Ok(())
+}
+
+/// The long-running mode. Exits 0 on gone, SIGTERM, stdin EOF or max_ms (a final summary first).
+pub fn run(cfg: Config, max_ms: Option<u64>) -> Result<(), String> {
+    // SAFETY: the handler only stores to an atomic.
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_term as *const () as libc::sighandler_t);
+    }
+    let eof = std::sync::Arc::new(AtomicBool::new(false));
+    {
+        let eof = eof.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            let mut stdin = std::io::stdin().lock();
+            while std::io::Read::read(&mut stdin, &mut buf).is_ok_and(|n| n > 0) {}
+            eof.store(true, Ordering::SeqCst);
+        });
+    }
+    let t0 = Instant::now();
+    let t0_ns = frames::monotonic_ns();
+    let now = || t0.elapsed().as_millis() as u64;
+    let (session, pane) = (cfg.session.clone(), zellij::normalize(&cfg.pane));
+    let poll_ms = cfg.poll_ms;
+    let mut tr = Tracker::new(cfg, wall_ms(), 0);
+    let mut sub = Subscriber::start(Some(&session), &pane).ok();
+    let mut last_facts: Option<u64> = None;
+    let mut last_poll: Option<u64> = None;
+
+    loop {
+        let n = now();
+        if TERM.load(Ordering::SeqCst) || eof.load(Ordering::SeqCst) || max_ms.is_some_and(|m| n >= m) {
+            write_line(&tr.final_line(n));
+            break;
+        }
+        // Pane facts (also the gone/exited authority) at poll rate.
+        if last_facts.is_none_or(|t| n.saturating_sub(t) >= poll_ms) {
+            last_facts = Some(n);
+            match read_facts(&session, &pane) {
+                Ok(Some(f)) => tr.facts(f),
+                Ok(None) => tr.mark_gone(),
+                Err(_) => {}
+            }
+        }
+        // Poll fallback: nothing from either source for poll_ms.
+        if !tr.done && tr.quiet_ms(now()) >= poll_ms && last_poll.is_none_or(|t| now().saturating_sub(t) >= poll_ms) {
+            last_poll = Some(now());
+            if let Ok(text) = zellij::dump(Some(&session), &pane) {
+                let changed = tr.frame(now(), Source::Poll, &text);
+                if changed {
+                    // Confirm: a half-painted synchronized-output frame is replaced by the full one.
+                    std::thread::sleep(Duration::from_millis(120));
+                    if let Ok(text) = zellij::dump(Some(&session), &pane) {
+                        tr.frame(now(), Source::Poll, &text);
+                    }
+                }
+            }
+        }
+        if !tr.tick(now()).iter().all(|l| write_line(l)) || tr.done {
+            break;
+        }
+        // Wait for stream frames or the next deadline (<= 250 ms, so changes by time are prompt).
+        let mut wait = 250u64;
+        if let Some(w) = tr.next_wake_ms() {
+            wait = wait.min(w.saturating_sub(now()).max(1));
+        }
+        match sub.as_ref() {
+            Some(s) => match s.rx.recv_timeout(Duration::from_millis(wait)) {
+                Ok((at, vp)) => {
+                    tr.frame(at.saturating_sub(t0_ns) / 1_000_000, Source::Stream, &vp.join("\n"));
+                    while let Ok((at, vp)) = s.rx.try_recv() {
+                        tr.frame(at.saturating_sub(t0_ns) / 1_000_000, Source::Stream, &vp.join("\n"));
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => sub = None,
+            },
+            None => std::thread::sleep(Duration::from_millis(wait)),
+        }
+    }
+    drop(sub);
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn screen(text: &str) -> Screen {
+        let rows = text.lines().count();
+        Screen::from_ansi_rows(text, 100, rows)
+    }
+
+    fn tail(text: &str) -> (Option<String>, Vec<String>) {
+        content_lines(&screen(text), 12)
+    }
+
+    const PI: &str = include_str!("../tests/data/observe/pi-idle.ansi");
+    const KIMI: &str = include_str!("../tests/data/observe/kimi-idle.ansi");
+    const CODEX: &str = include_str!("../tests/data/observe/codex-idle.ansi");
+    const CLAUDE_DIALOG: &str = include_str!("../tests/data/observe/claude-idle.ansi");
+    const CLAUDE_IDLE: &str = include_str!("../tests/data/observe/claude-bypass-idle.synthetic.ansi");
+
+    #[test]
+    fn pi_statusline_is_never_the_tail() {
+        let (t, lines) = tail(PI);
+        let t = t.unwrap();
+        assert!(t.contains("playback") || t.contains("bridge"), "{t}");
+        assert!(!lines.iter().any(|l| l.contains("[░") || l.contains("Muse Wonder") || l.starts_with(" /tmp") || l.trim_start().starts_with("/tmp [")), "{lines:?}");
+    }
+
+    #[test]
+    fn kimi_no_session_line_is_content_and_footer_is_cut() {
+        let (t, lines) = tail(KIMI);
+        assert!(lines.iter().any(|l| l.contains("No session yet — one will be created on your first message.")), "{lines:?}");
+        assert!(t.unwrap().contains("No session yet"));
+        assert!(!lines.iter().any(|l| l.contains("/model: switch model") || l.contains("context:")), "{lines:?}");
+    }
+
+    #[test]
+    fn codex_prompt_and_status_are_footer() {
+        let (t, lines) = tail(CODEX);
+        assert!(t.unwrap().contains("/review - review any changes"));
+        assert!(!lines.iter().any(|l| l.contains("Ask Codex") || l.contains("for shortcuts") || l.contains("GPT-")), "{lines:?}");
+    }
+
+    #[test]
+    fn claude_idle_box_and_status_are_footer() {
+        let (t, lines) = tail(CLAUDE_IDLE);
+        assert_eq!(t.as_deref(), Some("✻ Brewed for 4m 51s"));
+        assert!(!lines.iter().any(|l| l.contains("bypass permissions") || l.contains("draft")), "{lines:?}");
+    }
+
+    #[test]
+    fn dialog_without_input_box_keeps_all_lines() {
+        let (t, lines) = tail(CLAUDE_DIALOG);
+        assert_eq!(t.as_deref(), Some(" Enter to confirm · Esc to cancel"));
+        assert!(lines.iter().any(|l| l.contains("Yes, I trust this folder")));
+    }
+
+    #[test]
+    fn lines_are_bounded_and_clipped() {
+        let long = "x".repeat(300);
+        let text = (0..30).map(|i| format!("{i} {long}")).collect::<Vec<_>>().join("\n");
+        let (_, lines) = content_lines(&screen(&text), 5);
+        assert_eq!(lines.len(), 5);
+        assert!(lines.iter().all(|l| l.chars().count() <= 200));
+    }
+
+    // ---- tracker -------------------------------------------------------------------------
+
+    fn cfg() -> Config {
+        Config { session: "s".into(), pane: "terminal_5".into(), poll_ms: 2000, heartbeat_ms: 5000, lines: 12 }
+    }
+
+    fn facts(exited: bool) -> Facts {
+        Facts { exited, rows: 10, cols: 40, command: Some("pi".into()), tab: "t".into(), tab_active: true, ..Default::default() }
+    }
+
+    fn page(progress: &str, clock: &str) -> String {
+        format!("build log line one\nProgress: {progress}\nelapsed {clock}s\n\n\n\n\n\n\n")
+    }
+
+    fn tracker() -> Tracker {
+        let mut t = Tracker::new(cfg(), 1_000_000, 0);
+        t.facts(facts(false));
+        t
+    }
+
+    fn last(lines: &[String]) -> Value {
+        serde_json::from_str(lines.last().expect("a line")).unwrap()
+    }
+
+    #[test]
+    fn first_frame_is_a_baseline_then_still_with_age() {
+        let mut t = tracker();
+        t.frame(100, Source::Poll, &page("46%", "1"));
+        let l = last(&t.tick(100));
+        assert_eq!(l["state"], "still");
+        assert_eq!(l["source"], "poll");
+        assert_eq!(l["still_ms"], 0);
+        let l = last(&t.tick(1100).iter().chain(t.tick(5200).iter()).cloned().collect::<Vec<_>>());
+        assert_eq!(l["still_ms"], 5100);
+        assert_eq!(l["t_ms"], 1_005_200);
+    }
+
+    #[test]
+    fn significant_change_is_moving_with_text_and_was_then_settles_to_still() {
+        let mut t = tracker();
+        t.frame(100, Source::Stream, &page("46%", "1"));
+        t.tick(100);
+        t.frame(1000, Source::Stream, &page("47%", "1"));
+        assert!(t.tick(1000).is_empty() || t.tick(1050).is_empty());
+        let out = t.tick(1300);
+        let l = last(&out);
+        assert_eq!(l["state"], "moving", "{l}");
+        assert_eq!(l["source"], "stream");
+        assert_eq!(l["changes"][0]["text"], "Progress: 47%");
+        assert_eq!(l["changes"][0]["was"], "Progress: 46%");
+        assert_eq!(l["changes"][0]["row"], 1);
+        assert_eq!(l["tail_line"], "elapsed 1s");
+        let out = t.tick(1300 + 2300);
+        let l = last(&out);
+        assert_eq!(l["state"], "still");
+        assert_eq!(l["changes"].as_array().unwrap().len(), 0);
+        assert!(l["still_ms"].as_u64().unwrap() >= 2000);
+    }
+
+    const SPIN: [&str; 4] = ["|", "/", "-", "\\"];
+
+    #[test]
+    fn a_stream_spinner_becomes_animating_not_moving() {
+        let mut t = tracker();
+        t.frame(0, Source::Stream, &page("46%", "0").replace("build log", &format!("{} build log", SPIN[0])));
+        let mut last_state = String::new();
+        let mut hz = Value::Null;
+        for i in 1..=30u64 {
+            let now = i * 300;
+            t.frame(now, Source::Stream, &page("46%", "0").replace("build log", &format!("{} build log", SPIN[i as usize % 4])));
+            for l in t.tick(now + 250) {
+                let v: Value = serde_json::from_str(&l).unwrap();
+                last_state = v["state"].as_str().unwrap().to_string();
+                hz = v["animation_hz"].clone();
+            }
+        }
+        assert_eq!(last_state, "animating", "hz {hz}");
+        assert!(hz.as_f64().is_some_and(|h| h > 1.0), "{hz}");
+        let v = t.summary(9250, t.state_at(9250));
+        assert_eq!(v["animations"][0]["row"], 0);
+    }
+
+    #[test]
+    fn a_polled_spinner_is_animating_but_a_polled_counter_is_values() {
+        let mut t = tracker();
+        let mut c = tracker();
+        for i in 0..10u64 {
+            let now = i * 1500;
+            t.frame(now, Source::Poll, &page("46%", "0").replace("build log", &format!("{} build log", SPIN[i as usize % 4])));
+            c.frame(now, Source::Poll, &page(&format!("{}%", 40 + i), "0"));
+            t.tick(now + 300);
+            c.tick(now + 300);
+        }
+        assert_eq!(t.state_at(14_000), State::Animating);
+        assert_eq!(c.state_at(14_000), State::Moving);
+        let v = c.summary(14_000, State::Moving);
+        assert!(v["animations"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn silence_is_blind_not_still() {
+        let mut t = tracker();
+        t.frame(0, Source::Poll, &page("1%", "1"));
+        assert_eq!(last(&t.tick(0))["state"], "still");
+        assert_eq!(t.state_at(4999), State::Still);
+        let l = last(&t.tick(5000));
+        assert_eq!(l["state"], "blind");
+        assert_eq!(l["blind_ms"], 5000);
+        // a frame ends blindness
+        t.frame(6000, Source::Poll, &page("1%", "1"));
+        let l = last(&t.tick(6000));
+        assert_eq!(l["state"], "still");
+        assert_eq!(l["blind_ms"], 0);
+    }
+
+    #[test]
+    fn never_a_frame_is_blind_with_null_ages() {
+        let mut t = tracker();
+        assert_eq!(last(&t.tick(100))["state"], "still"); // not yet blind
+        let l = last(&t.tick(5200));
+        assert_eq!(l["state"], "blind");
+        assert!(l["still_ms"].is_null());
+        assert!(l["last_frame_ms"].is_null());
+        assert_eq!(l["source"], "none");
+    }
+
+    #[test]
+    fn blind_threshold_scales_with_poll() {
+        let mut c = cfg();
+        c.poll_ms = 4000;
+        let mut t = Tracker::new(c, 0, 0);
+        t.frame(0, Source::Poll, &page("1%", "1"));
+        t.tick(0);
+        assert_eq!(last(&t.tick(7999))["state"], "still");
+        assert_eq!(last(&t.tick(8000))["state"], "blind");
+    }
+
+    #[test]
+    fn exited_and_gone() {
+        let mut t = tracker();
+        t.frame(0, Source::Poll, &page("1%", "1"));
+        t.tick(0);
+        let mut f = facts(true);
+        f.exit_status = Some(3);
+        t.facts(f);
+        let l = last(&t.tick(100));
+        assert_eq!(l["state"], "exited");
+        assert_eq!(l["pane_facts"]["exit_status"], 3);
+        t.mark_gone();
+        let l = last(&t.tick(200));
+        assert_eq!(l["state"], "gone");
+        assert!(t.done);
+        assert!(t.tick(300).is_empty());
+    }
+
+    #[test]
+    fn heartbeat_every_interval_and_not_before() {
+        let mut t = tracker();
+        t.frame(0, Source::Poll, &page("1%", "1"));
+        assert_eq!(t.tick(0).len(), 1);
+        assert!(t.tick(1000).is_empty());
+        t.frame(2000, Source::Poll, &page("1%", "1"));
+        assert!(t.tick(4900).is_empty());
+        assert_eq!(t.tick(5000).len(), 1);
+    }
+
+    #[test]
+    fn typing_in_the_footer_input_is_not_movement() {
+        let mut t = Tracker::new(cfg(), 0, 0);
+        let mut f = facts(false);
+        f.rows = 12;
+        f.cols = 100;
+        t.facts(f);
+        let base = |draft: &str| format!("work done\n\n\n\n\n\n\n{}\n❯ {draft}\n{}\n status\n\n", "─".repeat(100), "─".repeat(100));
+        t.frame(0, Source::Poll, &base(""));
+        t.tick(0);
+        t.frame(1000, Source::Stream, &base("hello"));
+        assert!(t.tick(1300).is_empty());
+        assert_eq!(t.state_at(1300), State::Still);
+    }
+
+    #[test]
+    fn summary_lines_obey_the_size_bound() {
+        let mut t = Tracker::new(cfg(), 0, 0);
+        let mut f = facts(false);
+        f.rows = 30;
+        f.cols = 100;
+        f.title = "t".repeat(500);
+        t.facts(f);
+        let wide = |c: char| (0..30).map(|i| format!("{i:02} {}", c.to_string().repeat(120))).collect::<Vec<_>>().join("\n");
+        t.frame(0, Source::Poll, &wide('a'));
+        t.tick(0);
+        t.frame(1000, Source::Stream, &wide('b'));
+        for l in t.tick(1300) {
+            assert!(l.len() <= MAX_LINE_BYTES, "{}", l.len());
+            let v: Value = serde_json::from_str(&l).unwrap();
+            assert_eq!(v["v"], 1);
+        }
+        let big = fit(json!({"changes": (0..8).map(|i| json!({"row": i, "text": "é".repeat(200), "was": "é".repeat(200)})).collect::<Vec<_>>(), "lines": vec!["é".repeat(200); 12], "tail_line": "é".repeat(200), "pane_facts": {"title": "x".repeat(900)}}));
+        assert!(big.len() <= MAX_LINE_BYTES, "{}", big.len());
+    }
+
+    #[test]
+    fn facts_parse_tab_activity_exit_status_and_missing_pane() {
+        let panes = r#"[{"id":5,"is_plugin":false,"is_suppressed":false,"title":"x","exited":true,"exit_status":3,"pane_content_columns":80,"pane_content_rows":20,"cursor_coordinates_in_pane":[2,7],"terminal_command":"pi","tab_id":4,"tab_name":"dir:x"}]"#;
+        let tabs = r#"[{"tab_id":3,"active":true},{"tab_id":4,"active":false}]"#;
+        let f = parse_facts(panes, Some(tabs), "terminal_5").unwrap().unwrap();
+        assert!(f.exited && !f.tab_active);
+        assert_eq!(f.exit_status, Some(3));
+        assert_eq!(f.cursor, Some((7, 2)));
+        assert!(parse_facts(panes, Some(tabs), "terminal_6").unwrap().is_none());
+        let active = parse_facts(panes, Some(r#"[{"tab_id":4,"active":true}]"#), "5").unwrap().unwrap();
+        assert!(active.tab_active);
+    }
+
+    #[test]
+    fn hz_is_parsed_from_motion_text() {
+        assert_eq!(parse_hz("motion r39 c0 ongoing animation at 1.5 Hz"), Some(1.5));
+        assert_eq!(parse_hz("motion r39 c0 ongoing animation"), None);
+    }
+}
+

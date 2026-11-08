@@ -13,6 +13,7 @@ pub mod grid;
 pub mod interact;
 pub mod look;
 pub mod mcp;
+pub mod observe;
 pub mod render;
 pub mod sandbox;
 pub mod screen;
