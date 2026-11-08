@@ -147,7 +147,8 @@ enum Cmd {
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
     },
-    /// Compact NDJSON summaries of one pane's state (moving/animating/still/blind/exited/gone). Reads only.
+    /// Compact NDJSON summaries of one pane's state (moving/animating/still/blind/exited/gone),
+    /// the content above the footer band and the footer band itself. Reads only.
     Observe {
         #[arg(long)]
         session: String,
