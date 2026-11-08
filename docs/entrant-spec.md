@@ -557,3 +557,20 @@ The first `deliver` came 180 ms after `baseline_t`, inside the 200 ms floor, so 
 ## 11. Checking an entrant
 
 The harness will provide `jing-sight entrant check <dir> [--recording <file>]`. It will run the entrant against development recordings, apply every rule in section 8, run it twice to check determinism, and print the violations. Until that command exists, the examples in sections 6 and 10 are the reference for message shapes.
+
+## 12. Built-in entrants and the preset
+
+`jing-sight` answers these entrants in-process (no subprocess, no `entrant.json`); name them in a combination like any other. A same-named directory under `--entrants` wins.
+
+| slot | name | what it does |
+|---|---|---|
+| detect | `exact` | Per-cell comparison with the previous frame. C-W1: dispatched before any request is built, rows that are normalized-equal are skipped by a borrow-only comparison, so an unchanged frame allocates nothing. Output is identical to the per-cell `sig` scan. |
+| separate | `looping` | Word-expanded, 8-adjacent regions of changed cells (wide-character continuations belong to their word); a region is suppressed when its (predecessor change sets, change set) key already occurred within `window_ms` (default 2000). A counter that shows new values stays significant; spinners and cycling glyphs become `animations` with a measured `rate_hz`. Port of the origin's `entrants/separate/looping`. It does not catch a monotonically counting clock; no loop-based separator does. |
+| separate | `recurrence` | Per-cell recurrence (`n=3`, `window_ms=2000`). Loses the units digit of fast counters (a 10 Hz "Progress: NN%" collapses to "ongoing animation at 10 Hz"). Kept for comparison. |
+| decide | `adaptive` | Quiet (`quiet_ms=200`) and cap (`cap_ms=1000`, never more than 4500 ms) windows double for every consecutive frame interval shorter than `fast_ms` (50); they return to base once no frame arrives for `fast_ms`. Only an animation that LEFT the list counts as deliverable activity. Holds to the rate floor instead of being deferred. Port of the origin's `entrants/decide/adaptive`. |
+| decide | `quiet` | Quiet window plus cap. Kept for comparison. |
+| refresh | `cadence` | Keyframe on a period, on a diff count, or when more than half the cells changed. |
+| compose | `objects` | Object-aware items. |
+| rank | `state-priority` | Mandatory `current` items first on keyframes, then by state priority within the byte budget. |
+
+`--combo preset` (also `default`) is `detect=exact separate=looping decide=adaptive refresh=cadence compose=objects rank=state-priority`.

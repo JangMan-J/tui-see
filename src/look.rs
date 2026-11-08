@@ -25,13 +25,16 @@ pub struct Options {
     /// Zone grid as (rows, cols).
     pub zones: (usize, usize),
     pub max_objects: usize,
+    /// Render the overlay PNG and write it under the runtime dir. Off by default: a machine reader of
+    /// `--json` has no use for the file.
+    pub overlay: bool,
 }
 
 pub struct Look {
     pub text: String,
     pub json: Value,
     pub png: Vec<u8>,
-    pub path: PathBuf,
+    pub path: Option<PathBuf>,
 }
 
 pub const DEFAULT_ZONES: (usize, usize) = (3, 4);
@@ -120,17 +123,21 @@ pub fn look(opts: &Options) -> Result<Look, String> {
     };
     let zones = Zones::new(opts.zones.0, opts.zones.1, rows, cols);
     let snapshot = format!("{:08x}", hash as u32);
-    let overlay = render::overlay(&screen_img, cols, rows, &objs, &zones, fonts);
     let mut png = Vec::new();
-    overlay.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| format!("cannot encode overlay: {e}"))?;
-    let dir = out_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let path = dir.join(format!("{snapshot}.png"));
-    std::fs::write(&path, &png).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    prune(&dir, 32);
+    let mut path = None;
+    if opts.overlay {
+        let overlay = render::overlay(&screen_img, cols, rows, &objs, &zones, fonts);
+        overlay.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| format!("cannot encode overlay: {e}"))?;
+        let dir = out_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let p = dir.join(format!("{snapshot}.png"));
+        std::fs::write(&p, &png).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+        prune(&dir, 32);
+        path = Some(p);
+    }
 
-    let text = format_text(&source_line, cols, rows, cursor, &snapshot, &zones, &objs, opts.max_objects, &path);
-    let json = json!({
+    let text = format_text(&source_line, cols, rows, cursor, &snapshot, &zones, &objs, opts.max_objects, path.as_deref());
+    let mut json = json!({
         "version": 1,
         "source": source_line,
         "cols": cols,
@@ -138,21 +145,25 @@ pub fn look(opts: &Options) -> Result<Look, String> {
         "cursor": cursor,
         "snapshot": snapshot,
         "zones": { "rows": zones.rows, "cols": zones.cols, "row_edges": zones.row_edges, "col_edges": zones.col_edges },
-        "overlay": path,
         "viewport": viewport,
         "objects": objs,
     });
+    if let Some(p) = &path {
+        json["overlay"] = json!(p);
+    }
     Ok(Look { text, json, png, path })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn format_text(source: &str, cols: usize, rows: usize, cursor: Option<(usize, usize)>, snapshot: &str, zones: &Zones, objs: &[Obj], max: usize, path: &Path) -> String {
+fn format_text(source: &str, cols: usize, rows: usize, cursor: Option<(usize, usize)>, snapshot: &str, zones: &Zones, objs: &[Obj], max: usize, path: Option<&Path>) -> String {
     let mut s = String::new();
     let cursor = cursor.map_or("cursor hidden or unknown".to_string(), |(r, c)| format!("cursor r{r} c{c}"));
     let last = zones.letter(zones.rows - 1, zones.cols - 1);
     let _ = writeln!(s, "{source}");
     let _ = writeln!(s, "{cols}x{rows} cells · {cursor} · snapshot {snapshot} · zones A-{last} ({}x{}, row-major) · {} objects", zones.rows, zones.cols, objs.len());
-    let _ = writeln!(s, "overlay {}", path.display());
+    if let Some(path) = path {
+        let _ = writeln!(s, "overlay {}", path.display());
+    }
     s.push_str(&object_lines(objs, max));
     s
 }

@@ -1,0 +1,3 @@
+{"id": "clock", "kind": "noise", "at_t": 0, "end_t": null, "rect": [2, 8, 2, 12]}
+{"id": "idle", "kind": "idle", "at_t": 500000000, "end_t": 19900000000}
+{"id": "done", "kind": "change", "at_t": 20000000000, "rect": [0, 0, 0, 14], "text": "status: done", "style": null}
