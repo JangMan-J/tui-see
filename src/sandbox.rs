@@ -116,6 +116,26 @@ impl Session {
         Err(format!("session {} has no pane after 8 s", session.name))
     }
 
+    /// Open one more pane in this session running `argv` (`zellij run`), and return it once it has a
+    /// viewport.
+    pub fn run_pane<S: AsRef<str>>(&self, argv: &[S]) -> Result<Pane, String> {
+        let before: Vec<String> = zellij::panes(Some(&self.name))?.into_iter().map(|p| p.id).collect();
+        let mut args = vec!["run", "--"];
+        args.extend(argv.iter().map(AsRef::as_ref));
+        zellij::zellij(Some(&self.name), &args)?;
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            let found = zellij::panes(Some(&self.name))
+                .ok()
+                .and_then(|p| p.into_iter().find(|p| !p.is_plugin && p.cols > 0 && p.rows > 0 && !before.contains(&p.id)));
+            if let Some(pane) = found {
+                return Ok(pane);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(format!("no new pane in {} after 8 s", self.name))
+    }
+
     /// Send literal text to the pane (no control characters), through the same Zellij action agents use.
     pub fn write_chars(&self, text: &str) -> Result<(), String> {
         zellij::zellij(Some(&self.name), &["action", "write-chars", "--pane-id", &self.pane.id, "--", text]).map(|_| ())

@@ -311,6 +311,21 @@ impl Tracker {
         now.saturating_sub(self.last_frame_ms.unwrap_or(self.start_ms))
     }
 
+    /// The newest frame, as parsed cells.
+    pub fn screen(&self) -> Option<&Screen> {
+        self.cur.as_ref()
+    }
+
+    /// Whether the separator has recognised this cell as an ongoing animation (separate=looping).
+    pub fn animated(&self, row: usize, col: usize) -> bool {
+        self.known.contains_key(&(row, col))
+    }
+
+    /// The pane's facts as last read.
+    pub fn pane_facts(&self) -> Option<&Facts> {
+        self.facts.as_ref()
+    }
+
     pub fn have_frame(&self) -> bool {
         self.last_frame_ms.is_some()
     }

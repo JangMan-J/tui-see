@@ -173,6 +173,64 @@ impl Drop for Subscriber {
     }
 }
 
+/// `pane_id` and viewport rows of one `pane_update` event, or `None` for any other line.
+fn pane_viewport(line: &str) -> Option<(String, Vec<String>)> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v.get("event").and_then(Value::as_str) != Some("pane_update") {
+        return None;
+    }
+    let pane = v.get("pane_id").and_then(Value::as_str)?.to_string();
+    let rows = v.get("viewport").and_then(Value::as_array)?;
+    Some((pane, rows.iter().map(|r| r.as_str().unwrap_or_default().to_string()).collect()))
+}
+
+/// One `zellij subscribe` over several panes: each `pane_update` arrives as (receive time, pane id,
+/// viewport rows). The channel closes when the subscriber exits.
+pub struct MultiSubscriber {
+    child: std::process::Child,
+    pub rx: std::sync::mpsc::Receiver<(u64, String, Vec<String>)>,
+}
+
+impl MultiSubscriber {
+    pub fn start(session: Option<&str>, panes: &[String]) -> Result<MultiSubscriber, String> {
+        if panes.is_empty() {
+            return Err("no panes to subscribe to".into());
+        }
+        let mut cmd = crate::zellij::command();
+        if let Some(s) = session {
+            cmd.args(["--session", s]);
+        }
+        let mut child = cmd
+            .args(["subscribe", "--format", "json", "--ansi", "--pane-id"])
+            .args(panes)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot run zellij subscribe: {e}"))?;
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let at = monotonic_ns();
+                if let Some((pane, vp)) = pane_viewport(&line)
+                    && tx.send((at, pane, vp)).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        Ok(MultiSubscriber { child, rx })
+    }
+}
+
+impl Drop for MultiSubscriber {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub struct Record<'a> {
     /// Fixture command line, run as the only pane of an owned throwaway session.
     pub fixture: Vec<String>,
