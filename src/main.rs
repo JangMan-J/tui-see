@@ -171,6 +171,50 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Watch several panes of one session with one process and one subscription: NDJSON state
+    /// transitions and settled interactive modals (with choices) on stdout, optionally POSTed to a hub.
+    SessionWatch {
+        #[arg(long)]
+        session: String,
+        /// Panes to watch; default every terminal pane of the session except this process's own.
+        #[arg(long, num_args = 1..)]
+        panes: Vec<String>,
+        /// Pane facts refresh interval.
+        #[arg(long, default_value_t = 1000)]
+        poll_ms: u64,
+        /// How long a modal's choices must hold still before it is reported.
+        #[arg(long, default_value_t = 150)]
+        settle_ms: u64,
+        /// Exit 0 after this many ms.
+        #[arg(long)]
+        max_ms: Option<u64>,
+        /// Also POST each event as JSON to this http:// URL.
+        #[arg(long, alias = "hub")]
+        webhook_url: Option<String>,
+    },
+    /// Print the interactive modal (kind, title, prompt, choices with key sequences) on a pane, or null.
+    Modal {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        session: Option<String>,
+    },
+    /// Pick a modal choice by id on an explicit pane; arrow steps are verified before Enter.
+    AnswerModal {
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        session: Option<String>,
+        /// Choice id as reported by modal / session-watch.
+        #[arg(long)]
+        choice: String,
+        /// Refuse unless the choice's label is exactly this.
+        #[arg(long)]
+        expect_label: Option<String>,
+        /// Per-step deadline for the selection to move.
+        #[arg(long, default_value_t = 1500)]
+        timeout_ms: u64,
+    },
     /// List visible Zellij panes (terminal and plugin).
     Panes {
         #[arg(long)]
@@ -365,6 +409,23 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Observe { session, pane, poll_ms, heartbeat_ms, lines, once, max_ms, json: _ } => {
             let cfg = jing_sight::observe::Config { session, pane, poll_ms: poll_ms.max(100), heartbeat_ms: heartbeat_ms.max(100), lines };
             if once { jing_sight::observe::once(cfg) } else { jing_sight::observe::run(cfg, max_ms) }
+        }
+        Cmd::SessionWatch { session, panes, poll_ms, settle_ms, max_ms, webhook_url } => jing_sight::session_watch::run(jing_sight::session_watch::Config {
+            session,
+            panes: if panes.is_empty() { None } else { Some(panes) },
+            poll_ms: poll_ms.max(100),
+            settle_ms,
+            max_ms,
+            webhook: webhook_url,
+        }),
+        Cmd::Modal { pane, session } => {
+            println!("{}", serde_json::to_string_pretty(&jing_sight::session_watch::read_modal(session.as_deref(), &pane)?).unwrap());
+            Ok(())
+        }
+        Cmd::AnswerModal { pane, session, choice, expect_label, timeout_ms } => {
+            let v = jing_sight::session_watch::answer(session.as_deref(), &pane, &choice, expect_label.as_deref(), timeout_ms)?;
+            println!("{v}");
+            if v["stage"] == "refused" { Err("answer-modal refused; no Enter sent".into()) } else { Ok(()) }
         }
         Cmd::Panes { session, json } => {
             let panes = zellij::panes(session.as_deref())?;

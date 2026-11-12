@@ -132,7 +132,7 @@ pub(crate) fn zellij(session: Option<&str>, args: &[&str]) -> Result<String, Str
     String::from_utf8(out.stdout).map_err(|_| "zellij printed non-UTF-8 output".into())
 }
 
-fn self_pane_id(session: Option<&str>) -> Option<String> {
+pub(crate) fn self_pane_id(session: Option<&str>) -> Option<String> {
     std::env::var("ZELLIJ_PANE_ID")
         .ok()
         .filter(|_| isolated().is_none())
