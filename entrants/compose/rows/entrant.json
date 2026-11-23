@@ -1,0 +1,16 @@
+{
+  "protocol": 2,
+  "name": "rows",
+  "slot": "compose",
+  "version": "0.1.0",
+  "command": ["./target/release/rows"],
+  "sources": ["cells"],
+  "inputs": ["cells"],
+  "params": {
+    "diff_scope": {"type": "string", "default": "span", "doc": "Local comparison: span or row."},
+    "style_scope": {"type": "string", "default": "group", "doc": "Local comparison: group or cell."}
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Composes current terminal rows, baseline removals, timed intermediate states and effective-style changes."
+}

@@ -4,11 +4,11 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use jing_sight::watch::combo;
-use jing_sight::watch::engine::{exact_detect, Slots};
-use jing_sight::watch::presets::{LoopingState, RecurrenceState};
-use jing_sight::watch::replay::{self, Event, Recording};
-use jing_sight::watch::score;
+use tuisee::watch::combo;
+use tuisee::watch::engine::{exact_detect, Slots};
+use tuisee::watch::presets::{LoopingState, RecurrenceState};
+use tuisee::watch::replay::{self, Event, Recording};
+use tuisee::watch::score;
 use serde_json::{Map, Value};
 
 fn corpus(name: &str, ext: &str) -> PathBuf {
@@ -106,7 +106,7 @@ fn recurrence_loses_progress_values_looping_keeps_them() {
     assert!(rc.sig_suppressed > 0, "{rc:?}");
 }
 
-fn run_preset(name: &str, spec: &str) -> (Recording, jing_sight::watch::engine::Engine) {
+fn run_preset(name: &str, spec: &str) -> (Recording, tuisee::watch::engine::Engine) {
     let rec = Recording::load(&corpus(name, "frames")).unwrap();
     let dir = std::env::temp_dir();
     let slots = combo::load(spec, &dir, &dir).unwrap();
@@ -175,7 +175,7 @@ fn quiet_and_recurrence_remain_selectable() {
 
 #[test]
 fn adaptive_idle_and_animation_rules() {
-    use jing_sight::watch::presets::{AdaptiveInput, AdaptiveState};
+    use tuisee::watch::presets::{AdaptiveInput, AdaptiveState};
     use serde_json::json;
     use std::collections::VecDeque;
     let frames: VecDeque<u64> = VecDeque::new();

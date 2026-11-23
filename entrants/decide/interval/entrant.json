@@ -1,0 +1,21 @@
+{
+  "protocol": 2,
+  "name": "interval",
+  "slot": "decide",
+  "version": "0.1.0",
+  "command": ["python3", "-I", "-B", "entrant.py"],
+  "sources": ["cells", "image"],
+  "inputs": [],
+  "params": {
+    "ms": {
+      "type": "int",
+      "default": 200,
+      "min": 10,
+      "max": 5000,
+      "doc": "Minimum interval in milliseconds since baseline_t before requesting a pending delivery."
+    }
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Delivers pending cells, transients, or animation-list changes at a fixed interval from baseline_t. Marks a delivery settled only when the latest frame carried no significant change; the harness enforces its delivery-rate floor."
+}

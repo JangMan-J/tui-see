@@ -1,0 +1,13 @@
+{
+  "protocol": 2,
+  "name": "keep-order",
+  "slot": "rank",
+  "version": "0.1.0-experiment",
+  "command": ["./target/release/keep-order"],
+  "sources": ["cells", "image"],
+  "inputs": [],
+  "params": {},
+  "uses_model": false,
+  "model": null,
+  "description": "Keep the longest compose-order prefix within the diff budget; on keyframes reserve every current item, then admit an optional compose-order prefix within the remaining budget. Output stays in compose order."
+}

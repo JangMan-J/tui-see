@@ -1,0 +1,22 @@
+{
+  "protocol": 2,
+  "name": "quiet",
+  "slot": "decide",
+  "version": "0.1.0",
+  "command": ["python3", "-I", "-B", "entrant.py"],
+  "sources": ["cells", "image"],
+  "inputs": [],
+  "params": {
+    "quiet_ms": {
+      "type": "int", "default": 250, "min": 0, "max": 5000,
+      "doc": "Quiet interval after the latest significant change, in milliseconds."
+    },
+    "cap_ms": {
+      "type": "int", "default": 0, "min": 0, "max": 5000,
+      "doc": "Optional unsettled-delivery deadline; zero disables this optional cap, not the protocol's 5 s safety cap."
+    }
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Deliver after a quiet interval without significant changes, or unsettled at an optional cap. Honor the delivery floor and always deliver before the protocol's mandatory 5 s pending limit. Uses only request timestamps and pending metadata."
+}

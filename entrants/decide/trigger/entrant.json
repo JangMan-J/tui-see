@@ -1,0 +1,16 @@
+{
+  "protocol": 2,
+  "name": "trigger",
+  "slot": "decide",
+  "version": "0.1.0",
+  "command": ["./target/release/trigger"],
+  "sources": ["cells", "image"],
+  "inputs": ["cells"],
+  "params": {
+    "cap_ms": {"type": "int", "default": 150, "min": 10, "max": 5000,
+               "doc": "Longest time pending changes are held after pending.first_t before an unsettled delivery."}
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Event-triggered delivery. Delivers settled as soon as a frame arrives with no significant change (or an armed wake fires with no frame in between), or when every cell still differing from the baseline lies inside an animation rect; delivers unsettled once cap_ms has passed since the first pending change. Otherwise holds with a wake at pending.first_t + cap_ms. Keeps its own copy of the baseline frame (cells and styles) to test the motion-only condition; holds until the 200 ms delivery floor instead of letting the harness defer."
+}

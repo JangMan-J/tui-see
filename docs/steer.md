@@ -1,6 +1,6 @@
 # Bounded steering
 
-`jing-sight steer --pane terminal_3 --session love --row 24 --col 35 --avoid-glyph x --safe-hold --timeout-ms 5000`
+`tuisee steer --pane terminal_3 --session love --row 24 --col 35 --avoid-glyph x --safe-hold --timeout-ms 5000`
 
 `steer` is opt-in input, not an observer. MCP exposes the same operation as `steer` (`avoid_glyph` is an array). Coordinates are zero-based. Row and column must be supplied together. Without a target, `--safe-hold` is required. The timeout is 1–60000 ms.
 
@@ -14,4 +14,4 @@ Eye `markers` now carry `state: active|occluded`. Occluded entries retain the ov
 
 Safe hold uses retained velocity only when delta is zero. `--max-stale-ms` (MCP `max_stale_ms`, default 5000) bounds its age: older headings refuse with `reason: "stale_velocity"` before guard dispatch. The strict boundary allows age equal to the limit. Unknown/zero headings still cannot trigger a guard.
 
-**One eye consumer owns a pane during a run.** Every `grid`/`observe`, including steer polling, advances the same saved per-pane baseline. Do not run competing observers.
+**One eye consumer owns a pane during a run.** Every `grid` observation, including steer polling, advances the same saved per-pane baseline. Do not run competing observers.

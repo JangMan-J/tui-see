@@ -51,7 +51,7 @@ pub fn watch(slots: Slots, opts: &LiveOptions, mut on_delivery: impl FnMut(&Deli
             let f = std::fs::File::create(p).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
             let mut w = std::io::BufWriter::new(f);
             use std::io::Write as _;
-            writeln!(w, "{}", frames::header(&pane.id, cols, rows, "jing-sight-record", &format!("live watch of {} {cols}x{rows}", pane.id))).map_err(|e| e.to_string())?;
+            writeln!(w, "{}", frames::header(&pane.id, cols, rows, "tuisee-record", &format!("live watch of {} {cols}x{rows}", pane.id))).map_err(|e| e.to_string())?;
             Some(w)
         }
         None => None,

@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use jing_sight::screen::{Cell, Rgb, Screen};
-use jing_sight::watch::engine::{exact_detect, sig, Rect};
+use tuisee::screen::{Cell, Rgb, Screen};
+use tuisee::watch::engine::{exact_detect, sig, Rect};
 
 struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);

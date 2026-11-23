@@ -1,0 +1,19 @@
+{
+  "protocol": 2,
+  "name": "density",
+  "slot": "refresh",
+  "version": "0.0.0-experiment",
+  "command": ["./target/release/density"],
+  "sources": ["cells", "image"],
+  "inputs": [],
+  "params": {
+    "frac_millis": {"type": "int", "default": 250, "min": 0, "max": 1000, "doc": "Experimental changed-cell fraction in thousandths. Zero disables the normal fraction axis."},
+    "min_cells": {"type": "int", "default": 8, "min": 0, "max": 1000000, "doc": "Experimental minimum changed cells required by the fraction axis."},
+    "wide_cols": {"type": "int", "default": 80, "min": 1, "max": 1000, "doc": "Use wide_frac_millis at or above this stored hello/reset column count."},
+    "wide_frac_millis": {"type": "int", "default": 100, "min": 0, "max": 1000, "doc": "Experimental wide-grid fraction in thousandths. Zero uses frac_millis instead."},
+    "unsettled_cells": {"type": "int", "default": 32, "min": 0, "max": 1000000, "doc": "Experimental absolute changed-cell trigger for unsettled deliveries. Zero disables this axis."}
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Experimental changed-cell fraction refresh, with a separate wide-grid fraction and an absolute unsettled trigger. Integer arithmetic; columns come from hello/reset. Ignores elapsed time and delivery count. Not a product default."
+}

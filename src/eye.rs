@@ -400,6 +400,7 @@ fn describe_state(screen: &Screen, prev_screen: Option<&Screen>, prev: Option<&V
     for r in 0..rows { for c in 0..cols {
         let cell = screen.at(r,c);
         if cell.bg != DEFAULT_BG || chip_cell[r * cols + c] {
+            chip_cell[r * cols + c] = true;
             chips.push(json!({"rect":[r,c,r,c],"glyph":if cell.ch.is_empty() {" "} else {&cell.ch},"fg":cell.fg,"bg":cell.bg}));
         }
     }}
@@ -576,8 +577,7 @@ fn state_path(session: &str, pane: &str) -> Result<PathBuf, String> {
     let root = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })))
-        .join("jing")
-        .join("sight");
+        .join("tuisee");
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).map_err(|e| e.to_string())?;
     // Hex escaping is reversible and avoids both path traversal and key collisions.
     let key = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'_' { (b as char).to_string() } else { format!("~{b:02x}") }).collect::<String>();
@@ -587,6 +587,17 @@ fn state_path(session: &str, pane: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn colored_row_cells_remain_markers_without_a_box() {
+        let screen = Screen::from_ansi_rows("\x1b[44mABCDEFGHIJKLMNOPQRST\x1b[0m", 20, 2);
+        let objects = look::screen_objects(&screen, &Zones::new(1, 1, 2, 20));
+        assert!(!objects.iter().any(|o| o.kind == Kind::Chip || o.kind == Kind::Box));
+        let state = describe(&screen);
+        for col in 0..20 {
+            assert!(state["chips"].as_array().unwrap().iter().any(|c| c["rect"] == json!([0,col,0,col])));
+            assert!(state["markers"].as_array().unwrap().iter().any(|m| m["pos"] == json!([0,col])), "missing colored cell {col}");
+        }
+    }
     fn arena(col: usize, food: bool) -> Screen {
         let mut rows = vec![vec![' ';82];29];
         rows[3][0]='┌'; rows[3][81]='┐'; rows[28][0]='└'; rows[28][81]='┘';

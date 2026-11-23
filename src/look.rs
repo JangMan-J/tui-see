@@ -53,14 +53,13 @@ pub fn parse_zones(s: &str) -> Result<(usize, usize), String> {
 }
 
 fn out_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("JING_SIGHT_DIR") {
+    if let Some(d) = std::env::var_os("TUISEE_DIR") {
         return PathBuf::from(d);
     }
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })))
-        .join("jing")
-        .join("sight")
+        .join("tuisee")
 }
 
 /// Fonts load once per process: fontconfig lookups cost more than a whole look.

@@ -1,8 +1,8 @@
 # Exact grid observation and verified navigation
 
 ```
-jing-sight grid --session love --pane terminal_3 --json
-jing-sight act-at --session love --pane terminal_3 --row 7 --col 7 --key Enter
+tuisee grid --session love --pane terminal_3 --json
+tuisee act-at --session love --pane terminal_3 --row 7 --col 7 --key Enter
 ```
 
 Coordinates are zero-based absolute terminal cells, not box-relative game coordinates.

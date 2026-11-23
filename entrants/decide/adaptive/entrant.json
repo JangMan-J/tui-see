@@ -1,0 +1,17 @@
+{
+  "protocol": 2,
+  "name": "adaptive",
+  "slot": "decide",
+  "version": "0.1.0",
+  "command": ["./target/release/adaptive"],
+  "sources": ["cells", "image"],
+  "inputs": [],
+  "params": {
+    "quiet_ms": {"type": "int", "default": 200, "min": 0, "max": 5000, "doc": "Base quiet window: deliver settled after this long without a significant change."},
+    "cap_ms": {"type": "int", "default": 1000, "min": 10, "max": 5000, "doc": "Base cap window: deliver unsettled once this long has passed since pending.first_t."},
+    "fast_ms": {"type": "int", "default": 50, "min": 1, "max": 1000, "doc": "Frame intervals shorter than this double both windows, once per consecutive fast interval; no frame for this long returns them to base."}
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Quiet/cap delivery whose windows adapt to the render rate. Deliver settled after quiet_ms without a significant change, or unsettled once cap_ms has passed since the first pending change. Each consecutive frame interval shorter than fast_ms, counted back from the newest frame in recent_frames_t, doubles both windows; once fast_ms passes with no frame the base windows apply again. The effective cap never exceeds 4500 ms, and a ready delivery inside the min_delivery_ms floor holds until the floor instead of being deferred."
+}

@@ -9,7 +9,7 @@ import uuid
 
 PROJECT = Path(__file__).resolve().parents[1]
 ROOT = PROJECT.parent
-BIN = PROJECT / "target/debug/jing-sight"
+BIN = PROJECT / "target/debug/tuisee"
 OUT = ROOT / "verification/live-checkpoint/mcp-smoke.json"
 SESSION = "tdrv-checkpoint-" + uuid.uuid4().hex[:10]
 report = {"session": SESSION, "events": [], "checks": [], "success": False}
@@ -90,7 +90,7 @@ try:
     report["versions"] = {
         "zellij": command(["zellij", "--version"]).strip(),
         "fzf": command(["fzf", "--version"]).strip(),
-        "jing-sight": command([str(BIN), "--version"]).strip(),
+        "tuisee": command([str(BIN), "--version"]).strip(),
     }
     command(["zellij", "attach", "--create-background", SESSION, "options",
              "--default-layout", str(PROJECT / "tests/fixtures/fzf-checkpoint.kdl")])

@@ -1,4 +1,4 @@
-//! `jing-sight gauntlet`: every recording × every combination, replayed twice for determinism, scored
+//! `tuisee gauntlet`: every recording × every combination, replayed twice for determinism, scored
 //! against the recording's oracle when one exists. Writes `report.json` and `scoreboard.md`.
 
 use std::fmt::Write as _;

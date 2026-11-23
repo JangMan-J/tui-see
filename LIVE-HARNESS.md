@@ -1,6 +1,6 @@
 # Live TUI harness
 
-This checkpoint uses Zellij panes, Jing Sight observations, and explicit input.
+This checkpoint uses Zellij panes, Tuisee observations, and explicit input.
 It does not depend on experimental watch entrants.
 
 ## Build
@@ -17,8 +17,8 @@ The demonstration also requires fzf and Bash.
 
 ## Agent interface
 
-Start the MCP server with `target/debug/jing-sight mcp`.
-The server exposes `panes`, `look`, `input`, and `wait` (plus `grid`, `act_at`, `steer`, `guard`).
+Start the MCP server with `target/debug/tuisee mcp`.
+The server exposes `panes`, `look`, `input`, and `wait` (plus `delta`, `grid`, `act_at`, `steer`, `guard`).
 An existing agent registration needs a server restart to expose the new tools.
 The CLI exposes the same input and wait operations.
 
@@ -42,11 +42,11 @@ For example:
 CLI equivalent:
 
 ```sh
-target/debug/jing-sight panes --session my-tui
-target/debug/jing-sight look --session my-tui --pane terminal_0 --json
-target/debug/jing-sight input --session my-tui --pane terminal_0 --keys Down
-target/debug/jing-sight wait --session my-tui --pane terminal_0 --contains '> beta'
-target/debug/jing-sight look --session my-tui --pane terminal_0 --json
+target/debug/tuisee panes --session my-tui
+target/debug/tuisee look --session my-tui --pane terminal_0 --json
+target/debug/tuisee input --session my-tui --pane terminal_0 --keys Down
+target/debug/tuisee wait --session my-tui --pane terminal_0 --contains '> beta'
+target/debug/tuisee look --session my-tui --pane terminal_0 --json
 ```
 
 ## Owned demonstration
@@ -57,7 +57,7 @@ From the repository root, create a uniquely named session:
 session="tdrv-checkpoint-$(date +%s)-$$"
 zellij attach --create-background "$session" options \
   --default-layout "$PWD/tests/fixtures/fzf-checkpoint.kdl"
-target/debug/jing-sight panes --session "$session"
+target/debug/tuisee panes --session "$session"
 ```
 
 Use the returned pane ID in the observation and input calls.

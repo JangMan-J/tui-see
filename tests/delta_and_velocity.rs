@@ -2,11 +2,11 @@ use std::path::Path;
 
 use serde_json::json;
 
-use jing_sight::delta::{delta_state_path, ingest_from_eye, step_screen_delta};
-use jing_sight::frames;
-use jing_sight::screen::Screen;
-use jing_sight::watch::combo;
-use jing_sight::watch::engine::{Engine, Frame, Slots};
+use tuisee::delta::{delta_state_path, ingest_from_eye, step_screen_delta};
+use tuisee::frames;
+use tuisee::screen::Screen;
+use tuisee::watch::combo;
+use tuisee::watch::engine::{Engine, Frame, Slots};
 
 fn make_arena_frame(seq: u64, ms: u64, col: usize, spinner_ch: char, food: bool) -> Frame {
     let mut rows = vec![vec![' '; 82]; 29];
@@ -116,7 +116,7 @@ fn eye_ingest_captures_intermediate_bounce_between_5hz_delta_polls() {
 
 #[test]
 fn markers_blob_only_when_a_marker_is_tracked() {
-    use jing_sight::delta::step_screen_delta_with;
+    use tuisee::delta::step_screen_delta_with;
     // Arena with a moving marker: markers are reported alongside the velocity output.
     let session = format!("integ-slim-arena-{}", std::process::id());
     let pane = "terminal_78";

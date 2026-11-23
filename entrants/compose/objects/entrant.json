@@ -1,0 +1,18 @@
+{
+  "protocol": 2,
+  "name": "objects",
+  "slot": "compose",
+  "version": "0.1.0",
+  "command": ["./target/release/objects"],
+  "sources": ["cells"],
+  "inputs": ["cells", "objects"],
+  "params": {
+    "repair": {"type": "string", "default": "rowgap", "doc": "Keyframe coverage repair for content outside detected objects: rowgap (per-row pieces joined across one cell), cluster (8-connected bounding boxes), none (ablation: objects only; incomplete coverage fails validation). The default only makes the entrant runnable; it is not a selected winner."},
+    "group": {"type": "string", "default": "objects", "doc": "Change grouping for diffs and keyframe change notes: objects (changed cells joined through the one-row objects of baseline and current that contain them, with container context) or cells (ablation: runs of changed cells only, no object geometry)."},
+    "history": {"type": "string", "default": "object", "doc": "Transient description: object (a transient inside a larger one-row object is described as that object's text at the time, reconstructed only when every other cell is known unchanged or covered by a spanning transient; the item rect is then the object) or supplied (ablation: the supplied transient rect and text, with the containing object named as context)."},
+    "missing": {"type": "string", "default": "cells", "doc": "Frames without an objects field: cells (explicit cell-based fallback, announced in an other item) or error (explicit error response)."}
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Compose deliveries around tuisee's geometric objects. Keyframes: one current item per detected object, text derived from cells for exactly the runs that item is the smallest container of, coverage gaps repaired from cells, a budget ladder (objects with styles, objects without styles, rows, bare rows) and an explicit contract-infeasibility error when no level fits. Diffs: changed cells grouped through baseline/current one-row objects into current or gone items with baseline text, style transitions and container context. Every supplied transient becomes a transient item with start/end times; animations become motion items; harness transient drops are reported. Object ids are never used; kinds are described as geometry."
+}

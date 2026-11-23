@@ -1,0 +1,22 @@
+[package]
+name = "objects"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "objects"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+# Tests only: the real harness keyframe checker, frame writer and tui_look objects. Not linked into the entrant.
+tuisee = { path = "../../.." }
+
+[profile.release]
+opt-level = 2

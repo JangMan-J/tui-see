@@ -1,16 +1,19 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use jing_sight::frames;
-use jing_sight::look::{self, Options, Source};
-use jing_sight::zellij;
+use tuisee::frames;
+use tuisee::look::{self, Options, Source};
+use tuisee::zellij;
 
-/// Jing Sight: terminal UI vision for agents (numbered objects, lettered zones, and an overlay image).
+/// Tuisee: terminal UI vision for agents (numbered objects, lettered zones, and an overlay image).
 #[derive(Parser)]
-#[command(name = "jing-sight", version)]
+#[command(name = "tuisee", version, arg_required_else_help = true, args_conflicts_with_subcommands = true)]
 struct Cli {
+    /// Print an MCP client configuration block for this executable and exit.
+    #[arg(long)]
+    mcp: bool,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -68,7 +71,7 @@ enum Cmd {
         #[arg(long)]
         session: Option<String>,
         /// Minimum delivery interval in milliseconds (rate floor, default 200 ms = 5 Hz ceiling).
-        #[arg(long, default_value_t = jing_sight::delta::DEFAULT_MIN_DELIVERY_MS)]
+        #[arg(long, default_value_t = tuisee::delta::DEFAULT_MIN_DELIVERY_MS)]
         min_delivery_ms: u64,
         /// Force a full-screen keyframe instead of a cropped delta.
         #[arg(long)]
@@ -147,74 +150,6 @@ enum Cmd {
         #[arg(long, default_value_t = 5000)]
         timeout_ms: u64,
     },
-    /// Compact NDJSON summaries of one pane's state (moving/animating/still/blind/exited/gone),
-    /// the content above the footer band and the footer band itself. Reads only.
-    Observe {
-        #[arg(long)]
-        session: String,
-        #[arg(long)]
-        pane: String,
-        #[arg(long, default_value_t = 2000)]
-        poll_ms: u64,
-        #[arg(long, default_value_t = 5000)]
-        heartbeat_ms: u64,
-        /// Content lines above the footer to include.
-        #[arg(long, default_value_t = 12)]
-        lines: usize,
-        /// One summary from dump-screen and list-panes, then exit.
-        #[arg(long)]
-        once: bool,
-        /// Exit 0 after this many ms, after a final summary.
-        #[arg(long)]
-        max_ms: Option<u64>,
-        /// Accepted for symmetry; the output is always NDJSON.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Watch several panes of one session with one process and one subscription: NDJSON state
-    /// transitions and settled interactive modals (with choices) on stdout, optionally POSTed to a hub.
-    SessionWatch {
-        #[arg(long)]
-        session: String,
-        /// Panes to watch; default every terminal pane of the session except this process's own.
-        #[arg(long, num_args = 1..)]
-        panes: Vec<String>,
-        /// Pane facts refresh interval.
-        #[arg(long, default_value_t = 1000)]
-        poll_ms: u64,
-        /// How long a modal's choices must hold still before it is reported.
-        #[arg(long, default_value_t = 150)]
-        settle_ms: u64,
-        /// Exit 0 after this many ms.
-        #[arg(long)]
-        max_ms: Option<u64>,
-        /// Also POST each event as JSON to this http:// URL.
-        #[arg(long, alias = "hub")]
-        webhook_url: Option<String>,
-    },
-    /// Print the interactive modal (kind, title, prompt, choices with key sequences) on a pane, or null.
-    Modal {
-        #[arg(long)]
-        pane: String,
-        #[arg(long)]
-        session: Option<String>,
-    },
-    /// Pick a modal choice by id on an explicit pane; arrow steps are verified before Enter.
-    AnswerModal {
-        #[arg(long)]
-        pane: String,
-        #[arg(long)]
-        session: Option<String>,
-        /// Choice id as reported by modal / session-watch.
-        #[arg(long)]
-        choice: String,
-        /// Refuse unless the choice's label is exactly this.
-        #[arg(long)]
-        expect_label: Option<String>,
-        /// Per-step deadline for the selection to move.
-        #[arg(long, default_value_t = 1500)]
-        timeout_ms: u64,
-    },
     /// List visible Zellij panes (terminal and plugin).
     Panes {
         #[arg(long)]
@@ -249,26 +184,32 @@ enum Cmd {
     },
     /// Run the MCP server on stdio (pane observations, explicit input, and bounded waits).
     Mcp,
-    /// Record a frames file (NDJSON, entrant spec section 4.1) from a live fixture in a throwaway Zellij session.
+    /// Write frames (NDJSON) from a saved Zellij subscribe stream or a live fixture.
     Frames {
+        /// Saved `zellij subscribe --format json --ansi` output; frames are spaced by --dt-ms.
+        #[arg(long, requires = "cols", conflicts_with = "record")]
+        from_zellij_jsonl: Option<PathBuf>,
         /// Run the fixture command given after `--` in an owned throwaway Zellij session and record its pane.
         #[arg(long)]
         record: bool,
         /// Fixture command, after `--`.
         #[arg(last = true, requires = "record")]
         fixture: Vec<String>,
-        /// Oracle path given to the fixture as JING_SIGHT_ORACLE (with --record).
+        /// Oracle path given to the fixture as TUISEE_ORACLE (with --record).
         #[arg(long, requires = "record")]
         oracle: Option<PathBuf>,
         /// Recording length in milliseconds (with --record).
         #[arg(long, default_value_t = 4500)]
         duration_ms: u64,
-        /// Pane width in cells (default 100).
+        /// Pane width in cells (required for conversion; defaults to 100 for recording).
         #[arg(long)]
         cols: Option<u16>,
-        /// Pane height in cells (default 30).
+        /// Pane height (first event height for conversion; defaults to 30 for recording).
         #[arg(long)]
         rows: Option<u16>,
+        /// Synthetic spacing between converted frames, in milliseconds.
+        #[arg(long, default_value_t = 80)]
+        dt_ms: u64,
         /// Header name.
         #[arg(long, default_value = "recording")]
         name: String,
@@ -288,7 +229,7 @@ enum Cmd {
         /// Instead of a pane: run this fixture command (after `--`) in an owned throwaway session.
         #[arg(last = true)]
         fixture: Vec<String>,
-        /// Oracle path given to the fixture as JING_SIGHT_ORACLE.
+        /// Oracle path given to the fixture as TUISEE_ORACLE.
         #[arg(long)]
         oracle: Option<PathBuf>,
         /// Stop after this many milliseconds; default: when the pane closes.
@@ -349,7 +290,17 @@ enum Cmd {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    match cli.cmd {
+    if cli.mcp {
+        let executable = std::env::current_exe().map_err(|e| format!("cannot locate this executable: {e}"))?;
+        let config = serde_json::json!({
+            "mcpServers": {
+                "tuisee": { "command": executable, "args": ["mcp"] }
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?);
+        return Ok(());
+    }
+    match cli.cmd.ok_or("give a command or --mcp")? {
         Cmd::Look { pane, session, image, cols, rows, viewport, zones, max_objects, json, out, overlay } => {
             let source = match (pane, image) {
                 (Some(pane), None) => Source::Pane { session, pane },
@@ -368,11 +319,11 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Grid { pane, session, json: _ } => {
-            println!("{}", serde_json::to_string_pretty(&jing_sight::eye::observe(session.as_deref(), &pane)?).unwrap());
+            println!("{}", serde_json::to_string_pretty(&tuisee::eye::observe(session.as_deref(), &pane)?).unwrap());
             Ok(())
         }
         Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out, overlay } => {
-            let d = jing_sight::delta::observe_delta(&jing_sight::delta::DeltaOptions {
+            let d = tuisee::delta::observe_delta(&tuisee::delta::DeltaOptions {
                 session,
                 pane,
                 min_delivery_ms,
@@ -392,40 +343,19 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Guard { pane, session, avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon } => {
-            let v=jing_sight::guard::run(session.as_deref(), &pane, &avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon)?;
+            let v=tuisee::guard::run(session.as_deref(), &pane, &avoid_glyph, ttl_ms, max_actions, max_stale_ms, status, stop, daemon)?;
             println!("{v}");
             if v["stage"]=="refused" { Err("guard refused".into()) } else { Ok(()) }
         }
         Cmd::Steer { pane, session, row, col, avoid_glyph, safe_hold, timeout_ms, max_stale_ms } => {
-            let value = jing_sight::steer::steer(session.as_deref(), &pane, row.zip(col).map(|(r,c)| [r,c]), &avoid_glyph, safe_hold, timeout_ms, max_stale_ms)?;
+            let value = tuisee::steer::steer(session.as_deref(), &pane, row.zip(col).map(|(r,c)| [r,c]), &avoid_glyph, safe_hold, timeout_ms, max_stale_ms)?;
             println!("{value}");
             if value["stage"] == "refused" { Err("steer refused; inspect action log".into()) } else { Ok(()) }
         }
         Cmd::ActAt { pane, session, row, col, key, from_row, from_col, step_row, step_col, timeout_ms } => {
-            let result = jing_sight::act_at::act_at(session.as_deref(), &pane, row, col, key.as_deref(), from_row.zip(from_col).map(|(r,c)| [r,c]), step_row, step_col, timeout_ms)?;
+            let result = tuisee::act_at::act_at(session.as_deref(), &pane, row, col, key.as_deref(), from_row.zip(from_col).map(|(r,c)| [r,c]), step_row, step_col, timeout_ms)?;
             println!("{result}");
             if result["reason"].is_string() { Err("act-at refused; key not fired".into()) } else { Ok(()) }
-        }
-        Cmd::Observe { session, pane, poll_ms, heartbeat_ms, lines, once, max_ms, json: _ } => {
-            let cfg = jing_sight::observe::Config { session, pane, poll_ms: poll_ms.max(100), heartbeat_ms: heartbeat_ms.max(100), lines };
-            if once { jing_sight::observe::once(cfg) } else { jing_sight::observe::run(cfg, max_ms) }
-        }
-        Cmd::SessionWatch { session, panes, poll_ms, settle_ms, max_ms, webhook_url } => jing_sight::session_watch::run(jing_sight::session_watch::Config {
-            session,
-            panes: if panes.is_empty() { None } else { Some(panes) },
-            poll_ms: poll_ms.max(100),
-            settle_ms,
-            max_ms,
-            webhook: webhook_url,
-        }),
-        Cmd::Modal { pane, session } => {
-            println!("{}", serde_json::to_string_pretty(&jing_sight::session_watch::read_modal(session.as_deref(), &pane)?).unwrap());
-            Ok(())
-        }
-        Cmd::AnswerModal { pane, session, choice, expect_label, timeout_ms } => {
-            let v = jing_sight::session_watch::answer(session.as_deref(), &pane, &choice, expect_label.as_deref(), timeout_ms)?;
-            println!("{v}");
-            if v["stage"] == "refused" { Err("answer-modal refused; no Enter sent".into()) } else { Ok(()) }
         }
         Cmd::Panes { session, json } => {
             let panes = zellij::panes(session.as_deref())?;
@@ -440,12 +370,12 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Input { pane, session, text, keys } => {
-            let receipt = jing_sight::interact::input(session.as_deref(), &pane, &keys, text.as_deref())?;
+            let receipt = tuisee::interact::input(session.as_deref(), &pane, &keys, text.as_deref())?;
             println!("{receipt}");
             Ok(())
         }
         Cmd::Wait { pane, session, contains, timeout_ms } => {
-            let result = jing_sight::interact::wait(session.as_deref(), &pane, &contains, timeout_ms)?;
+            let result = tuisee::interact::wait(session.as_deref(), &pane, &contains, timeout_ms)?;
             println!("{result}");
             if result["matched"] == true { Ok(()) } else { Err("visible-text deadline elapsed".into()) }
         }
@@ -453,23 +383,36 @@ fn run(cli: Cli) -> Result<(), String> {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?
-            .block_on(jing_sight::mcp::serve()),
-        Cmd::Frames { record, fixture, oracle, duration_ms, cols, rows, name, note, out } => {
-            if !record || fixture.is_empty() {
-                return Err("give --record -- CMD...".into());
+            .block_on(tuisee::mcp::serve()),
+        Cmd::Frames { from_zellij_jsonl, record, fixture, oracle, duration_ms, cols, rows, dt_ms, name, note, out } => {
+            if from_zellij_jsonl.is_none() && (!record || fixture.is_empty()) {
+                return Err("give --from-zellij-jsonl PATH --cols N, or --record -- CMD...".into());
             }
-            let size = Some((cols.unwrap_or(frames::FIXTURE_SIZE.0), rows.unwrap_or(frames::FIXTURE_SIZE.1)));
+            if cols == Some(0) || rows == Some(0) {
+                return Err("frame dimensions must be greater than zero".into());
+            }
+            let dt_ns = dt_ms.checked_mul(1_000_000).filter(|n| *n > 0)
+                .ok_or("--dt-ms must be positive and fit in nanoseconds")?;
             let file = std::fs::File::create(&out).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             let mut w = std::io::BufWriter::new(file);
-            let n = frames::record(&mut w, &frames::Record { fixture, size, duration: std::time::Duration::from_millis(duration_ms), name: &name, note: &note, oracle: oracle.as_deref() })?;
+            let n = match from_zellij_jsonl {
+                Some(input) => frames::convert_zellij_jsonl(&input, &mut w, &frames::Convert {
+                    cols: usize::from(cols.ok_or("conversion requires --cols")?), rows: rows.map(usize::from),
+                    dt_ns, name: &name, note: &note,
+                })?,
+                None => {
+                    let size = Some((cols.unwrap_or(frames::FIXTURE_SIZE.0), rows.unwrap_or(frames::FIXTURE_SIZE.1)));
+                    frames::record(&mut w, &frames::Record { fixture, size, duration: std::time::Duration::from_millis(duration_ms), name: &name, note: &note, oracle: oracle.as_deref() })?
+                }
+            };
             use std::io::Write as _;
             w.flush().map_err(|e| e.to_string())?;
             eprintln!("{n} frames -> {}", out.display());
             Ok(())
         }
         Cmd::Watch { pane, session, fixture, oracle, duration_ms, record, entrants, combo, seed, json } => {
-            use jing_sight::watch::{combo as cb, live, replay};
-            let scratch = std::env::temp_dir().join(format!("jing-sight-watch-{}", std::process::id()));
+            use tuisee::watch::{combo as cb, live, replay};
+            let scratch = std::env::temp_dir().join(format!("tuisee-watch-{}", std::process::id()));
             let slots = cb::load(&combo, &entrants, &scratch)?;
             let opts = live::LiveOptions {
                 session: session.as_deref(),
@@ -493,9 +436,9 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Run { frames: path, entrants, combo, seed, text, json } => {
-            use jing_sight::watch::{combo as cb, replay};
+            use tuisee::watch::{combo as cb, replay};
             let rec = replay::Recording::load(&path)?;
-            let scratch = std::env::temp_dir().join(format!("jing-sight-run-{}", std::process::id()));
+            let scratch = std::env::temp_dir().join(format!("tuisee-run-{}", std::process::id()));
             let slots = cb::load(&combo, &entrants, &scratch)?;
             let engine = replay::run(&rec, slots, seed)?;
             let report = replay::report(&rec, &engine);
@@ -512,13 +455,13 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Gauntlet { recordings, entrants, combos, seed, jobs, out } => {
-            use jing_sight::watch::gauntlet;
+            use tuisee::watch::gauntlet;
             let recs = gauntlet::find_recordings(&recordings)?;
             if recs.is_empty() {
                 return Err(format!("no *.frames.ndjson in {}", recordings.display()));
             }
             let combos = gauntlet::parse_combos(&combos)?;
-            let scratch = std::env::temp_dir().join(format!("jing-sight-gauntlet-{}", std::process::id()));
+            let scratch = std::env::temp_dir().join(format!("tuisee-gauntlet-{}", std::process::id()));
             let jobs = jobs.max(1);
             let tasks: Vec<(usize, usize)> = (0..recs.len()).flat_map(|r| (0..combos.len()).map(move |c| (r, c))).collect();
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -555,17 +498,17 @@ mod cli_tests {
     use super::*;
     #[test]
     fn guard_defaults_and_conflicts() {
-        match Cli::try_parse_from(["jing-sight","guard","--pane","terminal_1"]).unwrap().cmd {
+        match Cli::try_parse_from(["tuisee","guard","--pane","terminal_1"]).unwrap().cmd.unwrap() {
             Cmd::Guard { ttl_ms,max_actions,max_stale_ms,status,stop,daemon,.. } => {
                 assert_eq!((ttl_ms,max_actions,max_stale_ms),(60000,64,5000));
                 assert!(!status && !stop && !daemon);
             }, _=>panic!("wrong command")
         }
-        assert!(Cli::try_parse_from(["jing-sight","guard","--pane","1","--status","--stop"]).is_err());
+        assert!(Cli::try_parse_from(["tuisee","guard","--pane","1","--status","--stop"]).is_err());
     }
     #[test]
     fn delta_cli_defaults() {
-        match Cli::try_parse_from(["jing-sight", "delta", "--pane", "terminal_3"]).unwrap().cmd {
+        match Cli::try_parse_from(["tuisee", "delta", "--pane", "terminal_3"]).unwrap().cmd.unwrap() {
             Cmd::Delta { pane, session, min_delivery_ms, keyframe, json, out, overlay } => {
                 assert!(!overlay);
                 assert_eq!(pane, "terminal_3");
@@ -578,7 +521,7 @@ mod cli_tests {
     }
     #[test]
     fn panes_cli_json_flag() {
-        match Cli::try_parse_from(["jing-sight", "panes", "--json"]).unwrap().cmd {
+        match Cli::try_parse_from(["tuisee", "panes", "--json"]).unwrap().cmd.unwrap() {
             Cmd::Panes { session, json } => {
                 assert!(session.is_none());
                 assert!(json);
@@ -590,7 +533,7 @@ mod cli_tests {
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
-        eprintln!("jing-sight: {e}");
+        eprintln!("tuisee: {e}");
         std::process::exit(1);
     }
 }

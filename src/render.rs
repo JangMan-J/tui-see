@@ -25,15 +25,16 @@ fn fc_match(pattern: &str) -> Option<PathBuf> {
 }
 
 impl Fonts {
-    /// `JING_SIGHT_FONT` names the primary font file; otherwise prefers `Adwaita Mono` or fontconfig's `monospace`.
+    /// `TUISEE_FONT` names the primary font file.
+    /// Otherwise prefers `Adwaita Mono` or fontconfig's `monospace`.
     /// A few common fonts back it up for missing glyphs.
     pub fn load(px: f32) -> Result<Fonts, String> {
-        let primary = match std::env::var_os("JING_SIGHT_FONT") {
+        let primary = match std::env::var_os("TUISEE_FONT") {
             Some(p) => PathBuf::from(p),
             None => fc_match("Adwaita Mono")
                 .filter(|p| p.to_string_lossy().contains("AdwaitaMono"))
                 .or_else(|| fc_match("monospace"))
-                .ok_or("no monospace font: install fontconfig and a monospace font, or set JING_SIGHT_FONT to a .ttf file")?,
+                .ok_or("no monospace font: install fontconfig and a monospace font, or set TUISEE_FONT to a .ttf file")?,
         };
         let mut paths = vec![primary];
         for fallback in ["DejaVu Sans Mono", "Noto Sans Mono", "Noto Sans Symbols 2", "Noto Sans CJK SC"] {

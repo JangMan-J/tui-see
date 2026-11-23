@@ -3,14 +3,14 @@
 1.5 beacon K7Q2 for 0.04 then dots; 2.0 'kestrel' turns yellow (colour only); 2.5 nothing; 3.0 log line; then static
 except the spinner. Exits on q.
 
-Oracle: when JING_SIGHT_ORACLE names a file, every scripted event is appended there as one JSON line in the
-spec-review-002 oracle format. Times are CLOCK_MONOTONIC ns minus JING_SIGHT_T0_NS (the recorder's zero;
+Oracle: when TUISEE_ORACLE names a file, every scripted event is appended there as one JSON line in the
+spec-review-002 oracle format. Times are CLOCK_MONOTONIC ns minus TUISEE_T0_NS (the recorder's zero;
 default: this process's start), so they share the recorder's clock."""
 import json, os, sys, time, select, tty, termios
 
 out = sys.stdout
-T0 = int(os.environ.get("JING_SIGHT_T0_NS") or time.monotonic_ns())
-oracle = open(os.environ["JING_SIGHT_ORACLE"], "a", encoding="utf-8") if os.environ.get("JING_SIGHT_ORACLE") else None
+T0 = int(os.environ.get("TUISEE_T0_NS") or time.monotonic_ns())
+oracle = open(os.environ["TUISEE_ORACLE"], "a", encoding="utf-8") if os.environ.get("TUISEE_ORACLE") else None
 def now(): return time.monotonic_ns() - T0
 def event(**e):
     if oracle:

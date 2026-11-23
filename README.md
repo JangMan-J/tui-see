@@ -1,42 +1,63 @@
-# Jing Sight (`jing-sight`)
+# Tuisee (`tuisee`)
 
-Terminal UI vision for coding agents. **Jing Sight** (`jing-sight`) reads a Zellij pane or a terminal screenshot and returns numbered objects: boxes, colour bands, buttons, rules, and text. Each object has a zone letter and cell coordinates. An overlay image carries the same numbers, so an agent can say "object 31" instead of estimating where something is.
+Tuisee reads a Zellij pane or a terminal screenshot and returns numbered objects: boxes, colour bands, buttons, rules, and text. Each object has a zone letter and cell coordinates. An optional overlay image carries the same numbers. Detection uses terminal cells, colours, geometry, and changes over time, without rules for particular applications or prompts.
 
 The live harness also sends explicit input and waits for visible text.
 See [LIVE-HARNESS.md](LIVE-HARNESS.md) for the agent loop, build steps, and owned fzf demonstration.
 The input receipt confirms dispatch only, never the intended effect.
 
-## Use it from Pi
+## Build and install
 
-Pi starts the MCP server on demand. Register it once:
+Requires Rust, Linux, fontconfig and a monospace font. Live panes require Zellij with `list-panes --json`, targeted `dump-screen`, and `subscribe` support, plus Coreutils `timeout`. Screenshot input works without a running Zellij session.
 
 ```sh
-pi mcp add sight --exposure deferred \
-  --description "Jing Sight terminal vision: read a Zellij pane or terminal screenshot as a deterministic scene graph (numbered boxes, colour bands, chips, text) with zone letters, cell coordinates, and an overlay image." \
-  -- ~/.local/bin/jing-sight mcp
-pi mcp list
+cargo build --release --locked
+install -Dm755 target/release/tuisee "$HOME/.local/bin/tuisee"
 ```
 
-New sessions have the tools after the server binary is updated.
-Restart the MCP server or run `/reload` in a running session.
+The optional [external entrants](entrants/README.md) have their own build script, `./scripts/build-entrants.sh`. Native presets are built into Tuisee.
+
+## MCP
+
+Print a client configuration block with the absolute path of the executable being invoked:
+
+```sh
+tuisee --mcp
+```
+
+It emits JSON with this shape (the command path comes from your installation):
+
+```json
+{
+  "mcpServers": {
+    "tuisee": {
+      "command": "/absolute/path/to/tuisee",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Add the entry to your MCP client's configuration. `tuisee mcp` starts the stdio server; `--mcp` only prints configuration. Restart an existing server process after updating the binary. Tool names are listed below; the older `tui_`-prefixed names also remain callable.
 
 | Tool | What it does |
 |---|---|
-| `mcp__sight__panes` | Lists Zellij terminal panes: id, size in cells, title, tab, focus, and which pane is the calling agent |
-| `mcp__sight__look` | Returns the object list, the overlay image, and the same data as JSON in `structuredContent` |
-| `mcp__sight__input` | Sends one key or literal text to an explicit pane and reports dispatch |
-| `mcp__sight__wait` | Waits for literal visible text within a bounded deadline |
-| `mcp__sight__grid` | Reads exact box interiors, cursor, chips, and persistent per-pane markers |
-| `mcp__sight__act_at` | Moves a live cursor chip to absolute row/col using one arrow per verified step |
-| `mcp__sight__steer` | Opt-in bounded axis steering toward explicit row/col with logged wall/avoid guards |
-| `mcp__sight__guard` | Arms, inspects, or stops a persistent opt-in wall/avoid reflex |
+| `panes` | Lists visible Zellij terminal and plugin panes, dimensions, title, tab, focus, and the calling pane |
+| `look` | Returns numbered objects and JSON in `structuredContent`, with an optional overlay image |
+| `delta` | Returns cropped image changes, keyframes, and motion between observations |
+| `grid` | Reads exact box interiors, cursor, chips, and persistent per-pane markers |
+| `input` | Sends one key or literal text to an explicit pane and reports dispatch |
+| `wait` | Waits for literal visible text within a bounded deadline |
+| `act_at` | Moves a live cursor chip to absolute row/col using one arrow per verified step |
+| `steer` | Opt-in bounded axis steering toward explicit row/col with logged wall/avoid guards |
+| `guard` | Arms, inspects, or stops a persistent opt-in wall/avoid reflex |
 
 `look` arguments:
 - `pane`: a pane id, for example `terminal_3` or `3`.
 - Instead of `pane`: `image_path` (PNG or JPEG terminal screenshot) with `cols` and `rows`. Window chrome and padding around the terminal are found automatically.
 - `viewport`: screenshots only. The terminal area inside the image as `x,y,w,h` pixels, when detection gets it wrong.
 - `session`: the Zellij session. Default: the current one.
-- `image`: whether to return the overlay. Default `true`; use `false` for text only.
+- `image`: whether to return the overlay. Default `false`; use `true` for an image.
 - `zones`: the zone grid as rows × cols. Default `3x4`, letters A–L.
 - `max_objects`: the most objects to list. Default 150.
 
@@ -47,7 +68,7 @@ The observation and wait tools are read-only. The input tool can change the targ
 ```text
 pane terminal_1 · session work · "lazygit"
 100x30 cells · cursor r12 c4 · snapshot 3f9a1c2e · zones A-L (3x4, row-major) · 45 objects
-overlay /run/user/1000/jing/sight/3f9a1c2e.png
+overlay /run/user/1000/tuisee/3f9a1c2e.png
 #23  box   G  r9-15    c52-85  "Confirm"  in #8
 #31  chip  G  r13      c60-64  "Yes"  in #23
 #32  chip  G  r13      c72-75  "No"  in #23
@@ -75,12 +96,16 @@ A band that holds exactly one text run absorbs it, so `chip "Yes"` is one object
 ## Command line
 
 ```sh
-jing-sight panes
-jing-sight look --pane terminal_3
-jing-sight look --pane 3 --json --out /tmp/screen.png
-jing-sight look --image shot.png --cols 120 --rows 40
-jing-sight look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
+tuisee panes
+tuisee look --pane terminal_3
+tuisee look --pane 3 --json --out /tmp/screen.png
+tuisee look --image shot.png --cols 120 --rows 40
+tuisee look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
+tuisee delta --pane terminal_3 --overlay --json
+tuisee frames --from-zellij-jsonl capture.jsonl --cols 100 --dt-ms 200 --out frames.ndjson
 ```
+
+`frames --record` records a fixture in an isolated Zellij session. `watch`, `run`, and `gauntlet` provide live observation, saved-frame replay, and comparisons of entrant combinations. Use each command's `--help` for its options.
 
 ## How it works
 
@@ -99,14 +124,17 @@ jing-sight look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
   - Boxes are rectangular holes in a 3-pixel-per-cell frame of line arms, with title gaps bridged.
   - Rules are leftover line cells.
   - Text is runs of ink.
-- **Rendering:** box-drawing and block characters are drawn as shapes, the way terminals draw them. Other glyphs come from fontconfig's `monospace` font (override with `JING_SIGHT_FONT`).
-- **Overlay files:** written to `$XDG_RUNTIME_DIR/jing/sight` (falling back to `/run/user/$UID/jing/sight`, override with `JING_SIGHT_DIR`); the newest 32 are kept.
+- **Rendering:** box-drawing and block characters are drawn as shapes, the way terminals draw them. Other glyphs come from fontconfig's `monospace` font (override with `TUISEE_FONT`).
+- **Overlay files:** written to `$XDG_RUNTIME_DIR/tuisee` (falling back to `/run/user/$UID/tuisee`, override with `TUISEE_DIR`); the newest 32 are kept.
 
 ## Tests
 
 ```sh
 cargo test
+python3 scripts/check-mcp.py target/release/tuisee
 ```
+
+Live tests create and clean up private Zellij sessions. Plugin capture uses Zellij's bundled About plugin. The two Microsoft `tui-test` screenshot fixtures and the tests that read them are included in `tests/data/`; running those regression tests does not require installing `tui-test`.
 
 - **Box-character table:** checked against Unicode character names.
 - **Synthetic screen:** the full object list is written by hand from the screen's design.

@@ -1,0 +1,22 @@
+{
+  "protocol": 2,
+  "name": "cadence",
+  "slot": "refresh",
+  "version": "0.1.0-experiment",
+  "command": ["./target/release/cadence"],
+  "sources": ["cells", "image"],
+  "inputs": [],
+  "params": {
+    "period_ms": {
+      "type": "int", "default": 2000, "min": 0, "max": 30000,
+      "doc": "Experimental. Keyframe when since_keyframe_ns >= period_ms*1000000. Zero disables this axis."
+    },
+    "every_n": {
+      "type": "int", "default": 4, "min": 0, "max": 1000,
+      "doc": "Experimental. Keyframe when deliveries_since_keyframe >= every_n. Zero disables this axis."
+    }
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Request-based time/count cadence: keyframe at either inclusive threshold since the last keyframe. Ignores density, settled, frame contents, and dimensions. Experimental settings, not a product default."
+}

@@ -1,0 +1,5 @@
+target/
+reports/
+results/
+__pycache__/
+*.pyc

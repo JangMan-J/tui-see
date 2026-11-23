@@ -1,0 +1,16 @@
+{
+  "protocol": 2,
+  "name": "recurrence",
+  "slot": "separate",
+  "version": "0.1.0",
+  "command": ["python3", "-B", "entrant.py"],
+  "sources": ["cells"],
+  "inputs": ["cells"],
+  "params": {
+    "n": {"type": "int", "default": 3, "min": 1, "max": 100, "doc": "Minimum actual cell transitions in the rolling window, including this change."},
+    "window_ms": {"type": "int", "default": 2000, "min": 1, "max": 60000, "doc": "Rolling window for prior cell states and transition counts."}
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Suppress a changed cell only when its new grapheme and resolved style occurred in the rolling window and its transition count reaches n. Keep independent per-cell histories and merge suppressed cells into animation rectangles. All other input changes remain significant."
+}

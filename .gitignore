@@ -1,2 +1,4 @@
 target/
 tests/fixtures/reference/scratch/
+__pycache__/
+entrants/**/reports/

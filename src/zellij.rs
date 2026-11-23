@@ -241,8 +241,8 @@ mod tests {
                 "id": 0,
                 "is_plugin": true,
                 "is_suppressed": true,
-                "plugin_url": "file:/tmp/jing.wasm",
-                "title": "(.) - file:/tmp/jing.wasm",
+                "plugin_url": "file:/tmp/example.wasm",
+                "title": "(.) - file:/tmp/example.wasm",
                 "pane_content_columns": 58,
                 "pane_content_rows": 17,
                 "is_focused": false,
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(parsed[0].id, "plugin_0");
         assert!(parsed[0].is_plugin);
         assert!(parsed[0].is_suppressed);
-        assert_eq!(parsed[0].plugin_url.as_deref(), Some("file:/tmp/jing.wasm"));
+        assert_eq!(parsed[0].plugin_url.as_deref(), Some("file:/tmp/example.wasm"));
         assert!(!parsed[0].is_self);
 
         assert_eq!(parsed[1].id, "terminal_0");

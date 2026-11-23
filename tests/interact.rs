@@ -1,4 +1,4 @@
-use jing_sight::interact;
+use tuisee::interact;
 
 #[test]
 fn rejects_invalid_input_before_resolving_or_dispatching_to_a_pane() {

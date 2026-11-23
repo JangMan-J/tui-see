@@ -1,8 +1,8 @@
 //! The throwaway-session helper itself: a real Zellij client in a real PTY, in a private server dir.
 use std::time::{Duration, Instant};
 
-use jing_sight::sandbox::{Session, Spec};
-use jing_sight::zellij;
+use tuisee::sandbox::{Session, Spec};
+use tuisee::zellij;
 
 #[test]
 fn session_has_the_requested_size_and_lives_only_in_the_private_server() {
@@ -21,5 +21,11 @@ fn session_has_the_requested_size_and_lives_only_in_the_private_server() {
 }
 
 fn exe() -> std::path::PathBuf {
-    std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap().join(".local/bin/zellij")
+    use std::os::unix::fs::PermissionsExt;
+    let candidate = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_default().join(".local/bin/zellij");
+    if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0) {
+        candidate
+    } else {
+        "zellij".into()
+    }
 }

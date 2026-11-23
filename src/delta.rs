@@ -1,7 +1,7 @@
 //! 5 Hz Cropped PNG Image-Deltas + Sub-Window Velocity Preservation (`d-0063`).
 //!
 //! Persists per-pane delta baselines and intermediate sub-frame trajectories in
-//! `$XDG_RUNTIME_DIR/jing/sight/delta-<session>-<pane>.json` under `flock`.
+//! `$XDG_RUNTIME_DIR/tuisee/delta-<session>-<pane>.json` under `flock`.
 //! Enforces `min_delivery_ms` (default 200 ms = 5 updates/sec ceiling) and automatic
 //! full-screen keyframes every 5000 ms or when >50% of cells changed.
 
@@ -75,14 +75,13 @@ impl Drop for StateLock {
 }
 
 fn runtime_root() -> Result<PathBuf, String> {
-    let root = if let Some(d) = std::env::var_os("JING_SIGHT_DIR") {
+    let root = if let Some(d) = std::env::var_os("TUISEE_DIR") {
         PathBuf::from(d)
     } else {
         std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })))
-            .join("jing")
-            .join("sight")
+            .join("tuisee")
     };
     fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).map_err(|e| e.to_string())?;
     Ok(root)

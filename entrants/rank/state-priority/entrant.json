@@ -1,0 +1,19 @@
+{
+  "protocol": 2,
+  "name": "state-priority",
+  "slot": "rank",
+  "version": "0.1.0",
+  "command": ["./target/release/state-priority"],
+  "sources": ["cells", "image"],
+  "inputs": [],
+  "params": {
+    "stop_on_nonfit": {
+      "type": "bool",
+      "default": false,
+      "doc": "Ablation: stop optional selection at the first nonfitting item instead of skipping it; mandatory keyframe current items remain reserved."
+    }
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Reserve every keyframe current item, then select optional states in stable other, transient, gone, motion order; diffs use other, transient, gone, current, motion. Fit-skipping is the default, with a stop-on-first-nonfit ablation."
+}

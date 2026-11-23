@@ -1,0 +1,16 @@
+{
+  "protocol": 2,
+  "name": "looping",
+  "slot": "separate",
+  "version": "0.1.0",
+  "command": ["python3", "looping.py"],
+  "sources": ["cells"],
+  "inputs": ["cells"],
+  "params": {
+    "window_ms": {"type": "int", "default": 2000, "min": 1, "max": 60000,
+                  "doc": "A region's change set that repeats one produced within this many milliseconds is suppressed as looping."}
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Groups each frame's changed cells into regions (8-adjacent or sharing a word) and keys each region by the (cell, grapheme, style) triples of its changed cells and the words containing them. A region whose key equals one produced by an earlier frame within window_ms is a looping frame difference: its cells are suppressed and reported as animations. All other changed cells are significant."
+}

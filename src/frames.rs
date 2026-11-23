@@ -1,8 +1,8 @@
 //! Frames files: the NDJSON recording format the watch harness and the gauntlet share
 //! (entrant spec section 4.1 frames, with a header line and `reset` lines).
 //!
-//! The one producer is the recorder: it runs a program in an owned, throwaway Zellij session
-//! and timestamps the live `zellij subscribe` stream as it arrives.
+//! The recorder timestamps a live `zellij subscribe` stream in an owned, throwaway Zellij session.
+//! The converter imports saved subscribe streams with explicit synthetic frame spacing.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -85,6 +85,48 @@ fn viewport(line: &str) -> Result<Option<Vec<String>>, String> {
     Ok(Some(rows.iter().map(|r| r.as_str().unwrap_or_default().to_string()).collect()))
 }
 
+pub struct Convert<'a> {
+    pub cols: usize,
+    /// Defaults to the row count of the first event.
+    pub rows: Option<usize>,
+    pub dt_ns: u64,
+    pub name: &'a str,
+    pub note: &'a str,
+}
+
+/// Convert a saved `zellij subscribe --format json --ansi` stream. Every `pane_update` becomes one
+/// frame at `seq × dt_ns`; the first is the prime frame.
+pub fn convert_zellij_jsonl(input: &Path, out: &mut dyn Write, c: &Convert) -> Result<usize, String> {
+    if c.cols == 0 || c.rows == Some(0) || c.dt_ns == 0 {
+        return Err("conversion requires positive dimensions and frame spacing".into());
+    }
+    let file = std::fs::File::open(input).map_err(|e| format!("cannot read {}: {e}", input.display()))?;
+    let mut seq = 0u64;
+    let mut rows = c.rows;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some(vp) = viewport(&line)? else { continue };
+        let n = *rows.get_or_insert(vp.len());
+        if n == 0 {
+            return Err("pane_update has an empty viewport".into());
+        }
+        if seq == 0 {
+            let note = format!("{} · converted from {} with dt_ms={}", c.note, input.file_name().unwrap_or_default().to_string_lossy(), c.dt_ns / 1_000_000);
+            writeln!(out, "{}", header(c.name, c.cols, n, "zellij-subscribe", note.trim_start_matches(" · "))).map_err(|e| e.to_string())?;
+        }
+        let screen = Screen::from_ansi_rows(&vp.join("\n"), c.cols, n);
+        writeln!(out, "{}", frame(&screen, seq, seq.checked_mul(c.dt_ns).ok_or("converted timestamp overflow")?, Some(&vp), true)).map_err(|e| e.to_string())?;
+        seq += 1;
+    }
+    if seq == 0 {
+        return Err("no pane_update events in input".into());
+    }
+    Ok(seq as usize)
+}
+
 pub fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: timespec is a plain C struct and CLOCK_MONOTONIC is always available on Linux.
@@ -104,17 +146,17 @@ pub struct FixtureSession {
 }
 
 impl FixtureSession {
-    /// The fixture gets `JING_SIGHT_T0_NS` (`t0`, the caller's CLOCK_MONOTONIC zero) and, when given,
-    /// `JING_SIGHT_ORACLE`, so an oracle it writes shares the frames' clock.
+    /// The fixture gets `TUISEE_T0_NS` (`t0`, the caller's CLOCK_MONOTONIC zero) and, when given,
+    /// `TUISEE_ORACLE`, so an oracle it writes shares the frames' clock. The corresponding
     pub fn start(fixture: &[String], t0: u64, oracle: Option<&Path>) -> Result<FixtureSession, String> {
         Self::start_sized(fixture, t0, oracle, FIXTURE_SIZE)
     }
 
     pub fn start_sized(fixture: &[String], t0: u64, oracle: Option<&Path>, (cols, rows): (u16, u16)) -> Result<FixtureSession, String> {
         let mut spec = crate::sandbox::Spec::new(fixture.iter().cloned(), cols, rows);
-        spec.env.push(("JING_SIGHT_T0_NS".into(), t0.to_string()));
+        spec.env.push(("TUISEE_T0_NS".into(), t0.to_string()));
         if let Some(o) = oracle {
-            spec.env.push(("JING_SIGHT_ORACLE".into(), o.display().to_string()));
+            spec.env.push(("TUISEE_ORACLE".into(), o.display().to_string()));
         }
         let inner = crate::sandbox::Session::start(&spec)?;
         Ok(FixtureSession { session: inner.name.clone(), pane: inner.pane.clone(), inner })
@@ -239,7 +281,7 @@ pub struct Record<'a> {
     pub duration: Duration,
     pub name: &'a str,
     pub note: &'a str,
-    /// Passed to the fixture as `JING_SIGHT_ORACLE`.
+    /// Passed to the fixture as `TUISEE_ORACLE`.
     pub oracle: Option<&'a Path>,
 }
 
@@ -250,7 +292,7 @@ pub fn record(out: &mut dyn Write, r: &Record) -> Result<usize, String> {
     let (cols, rows) = (fx.pane.cols, fx.pane.rows);
     let sub = Subscriber::start(Some(&fx.session), &fx.pane.id)?;
     let note = format!("{} · {cols}x{rows} pane {} in session {}; fixture {:?}", r.note, fx.pane.id, fx.session, r.fixture);
-    writeln!(out, "{}", header(r.name, cols, rows, "jing-sight-record", note.trim_start_matches(" · "))).map_err(|e| e.to_string())?;
+    writeln!(out, "{}", header(r.name, cols, rows, "tuisee-record", note.trim_start_matches(" · "))).map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + r.duration;
     let mut seq = 0u64;
     loop {

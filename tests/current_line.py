@@ -14,7 +14,7 @@ from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
 ROOT = PROJECT.parent
-BIN = PROJECT / "target/debug/jing-sight"
+BIN = PROJECT / "target/debug/tuisee"
 LAYOUT = PROJECT / "tests/fixtures/fzf-checkpoint.kdl"
 OUT = ROOT / "verification/live-checkpoint/current-line.json"
 CRITERIA = Path(__file__).with_name("current_line_criteria.py")

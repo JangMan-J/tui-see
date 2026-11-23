@@ -1,0 +1,16 @@
+{
+  "protocol": 2,
+  "name": "periodicity",
+  "slot": "separate",
+  "version": "0.1.0",
+  "command": ["python3", "periodicity.py"],
+  "sources": ["cells"],
+  "inputs": ["cells"],
+  "params": {
+    "min_changes": { "type": "int", "default": 4, "min": 2, "max": 100, "doc": "Number of consecutive change intervals that must agree before a cell is treated as periodic." },
+    "tolerance": { "type": "float", "default": 0.25, "min": 0, "max": 1, "doc": "Largest allowed deviation of any of the last min_changes intervals from their mean, relative to the mean." }
+  },
+  "uses_model": false,
+  "model": null,
+  "description": "Keeps per-cell change times. A cell whose last min_changes change intervals are all within tolerance of their mean is suppressed as periodic motion and reported as an animation; everything else is significant. A regular cell that changes to a state it never showed, after it has already revisited a state (so its vocabulary is established), is significant."
+}
