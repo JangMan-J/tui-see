@@ -17,7 +17,7 @@ import threading
 import time
 
 
-TOOLS = {"inspect_screen", "stream_start", "stream_read", "stream_input", "stream_stop",
+TOOLS = {"inspect_ansi", "inspect_screen", "stream_start", "stream_read", "stream_input", "stream_stop",
          "stream_list", "grid", "delta", "wait", "act_at", "steer", "guard"}
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -298,6 +298,10 @@ def check_game(client, executable):
         regional = call("stream_read", session_id=session_id, region=board_slice, timeout_ms=0)
         exact = apply_region(regional["update"])
         assert exact["cells"] == {(4, col): before["cells"][4 * 100 + col] for col in range(1, 4)}, exact
+        board_ansi = call_tool(client, "inspect_ansi", session_id=session_id, region=board_slice)
+        assert board_ansi["structuredContent"]["seq"] == regional["seq"]
+        board_text = re.sub(r"\x1b\[[0-9;]*m", "", board_ansi["content"][0]["text"])
+        assert board_text == "".join(exact["cells"][(4, col)][0] or " " for col in range(1, 4))
         board_image = call_tool(client, "inspect_screen", session_id=session_id, region=board_slice, image=True)
         assert board_image["structuredContent"]["region"] == board_slice, board_image["structuredContent"]
         assert all(obj["cells"][0] == obj["cells"][2] == 4 for obj in board_image["structuredContent"]["objects"]), board_image["structuredContent"]
@@ -457,6 +461,19 @@ def check_regions(client):
         data = selected["structuredContent"]
         assert data["region"] == rectangle and data["seq"] == state["seq"], data
         assert not any(item["type"] == "image" for item in selected["content"]), "region PNG must be optional"
+        for args, expected in [({}, [0, 0, 11, 39]), ({"region": rectangle}, rectangle),
+                               ({"region": "A", "zones": "2x2"}, [0, 0, 5, 19])]:
+            dump = call_tool(client, "inspect_ansi", session_id=session, **args)
+            meta = dump["structuredContent"]
+            assert meta["region"] == expected and meta["seq"] == data["seq"], meta
+            assert len(dump["content"]) == 1 and dump["content"][0]["type"] == "text"
+            ansi = dump["content"][0]["text"]
+            lines = re.sub(r"\x1b\[[0-9;]*m", "", ansi).split("\r\n")
+            top, left, bottom, right = expected
+            assert len(lines) == bottom - top + 1
+            assert all(len(line) == right - left + 1 for line in lines)
+            assert lines[3-top][3-left] == "X" and ";48;2;" in ansi
+            assert ("READY" in ansi) == (top <= 7 <= bottom)
         original = {obj["id"]: obj for obj in full["structuredContent"]["objects"]}
         assert data["objects"], data
         for obj in data["objects"]:
@@ -515,7 +532,7 @@ def check_regions(client):
                            after_seq=0, timeout_ms=60)
         assert stale_input["dispatched"] and stale_input["resync"] and stale_input["timed_out"], stale_input
         assert apply_region(stale_input["update"])["cells"] == state["cells"], stale_input
-        for name in ("inspect_screen", "stream_read", "stream_input"):
+        for name in ("inspect_screen", "inspect_ansi", "stream_read", "stream_input"):
             for invalid in ([5, 1, 1, 13], [0, 0, 12, 1], "Z"):
                 args = {"session_id": session, "region": invalid}
                 if name == "stream_input":
@@ -628,7 +645,7 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, act_at/steer/guard, regional baselines/deltas/input/overlays, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, act_at/steer/guard, regional baselines/deltas/input/overlays, ANSI snapshots, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
     print(f"PASS real TuiGames Mines: {args.mines}" if args.mines else "SKIP real TuiGames Mines: executable absent (supply --mines)")
 

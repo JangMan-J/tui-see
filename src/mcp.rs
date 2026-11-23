@@ -45,6 +45,17 @@ pub struct InspectParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct InspectAnsiParams {
+    /// Live session from stream_start or stream_list.
+    pub session_id: String,
+    /// Zone letter or inclusive absolute cell rectangle [top,left,bottom,right]. Omit for the full screen.
+    pub region: Option<crate::region::Region>,
+    /// Letter grid in rows x columns, e.g. "4x6". Default "3x4". Maximum 26 zones.
+    pub zones: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct StreamStartParams {
     /// Executable followed by literal arguments, e.g. ["top", "-d", "1"].
     pub argv: Vec<String>,
@@ -290,7 +301,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Start a program once in an owned terminal. Save session_id and the initial cell keyframe in structuredContent.update. An optional region limits the returned cells. The program ends when this server disconnects.",
+        description = "Start a program in an owned terminal. Save session_id and the initial cell keyframe in structuredContent.update. Use region to limit its size. Later frames stay in the engine until requested. The program ends when this server disconnects.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
     )]
     async fn stream_start(&self, Parameters(p): Parameters<StreamStartParams>) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -407,7 +418,33 @@ impl Server {
     }
 
     #[tool(
-        description = "Locate numbered objects and their absolute cell bounds. Live sessions include terminal text and an observation seq. Screenshots provide shapes only. Use image=true for a numbered overlay or region to inspect part of the screen. To reconstruct cells, get a keyframe from stream_start or stream_read.",
+        description = "Read ANSI-styled rows and colors from a live session. Get its ID from stream_list or launch the program with stream_start. Returns one text block with the selected rows and metadata with the absolute region, cursor and seq. Use region to limit the dump and stream_read to follow changes.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn inspect_ansi(&self, Parameters(p): Parameters<InspectAnsiParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let (screen, seq) = match self.streams.snapshot_screen(&p.session_id) {
+            Ok(snapshot) => snapshot,
+            Err(error) => return fail(error),
+        };
+        let region = match view(p.region, p.zones.as_deref()) {
+            Ok(Some(view)) => match view.region.resolve(screen.rows, screen.cols, view.zones) {
+                Ok(rect) => rect,
+                Err(error) => return fail(error),
+            },
+            Ok(None) => [0, 0, screen.rows - 1, screen.cols - 1],
+            Err(error) => return fail(error),
+        };
+        let cursor = screen.cursor.filter(|&(row, col)| crate::region::contains(region, row, col));
+        let mut result = CallToolResult::success(vec![ContentBlock::text(screen.ansi_rows(region))]);
+        result.structured_content = Some(serde_json::json!({
+            "session_id": p.session_id, "seq": seq, "rows": screen.rows, "cols": screen.cols,
+            "region": region, "cursor": cursor,
+        }));
+        Ok(result)
+    }
+
+    #[tool(
+        description = "Locate numbered objects and their absolute cell bounds. For a live session, recover its ID with stream_list or launch the program with stream_start. Screenshots provide shapes only. Use image=true for a numbered overlay, region for part of the screen, or inspect_ansi for styled text rows. To reconstruct cells, get a keyframe from stream_start or stream_read.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn inspect_screen(&self, Parameters(p): Parameters<InspectParams>) -> Result<CallToolResult, rmcp::ErrorData> {
@@ -423,7 +460,7 @@ impl Server {
             (None, Some(path), Some(cols), Some(rows), viewport) if cols > 0 && rows > 0 => {
                 Target::Image(Source::Image { path: path.into(), cols, rows, viewport })
             }
-            _ => return fail("give session_id alone, or image_path with positive cols and rows; viewport is only for screenshots".into()),
+            _ => return fail("supply a session_id from stream_list or stream_start, or supply image_path with positive cols and rows. viewport applies only to screenshots".into()),
         };
         let streams = self.streams.clone();
         match tokio::task::spawn_blocking(move || {
@@ -497,7 +534,7 @@ mod tests {
         let srv = Server::new();
         let mut names: Vec<String> = srv.tool_router.list_all().into_iter().map(|t| t.name.into_owned()).collect();
         names.sort();
-        assert_eq!(names, vec!["act_at", "delta", "grid", "guard", "inspect_screen", "steer", "stream_input", "stream_list", "stream_read", "stream_start", "stream_stop", "wait"]);
+        assert_eq!(names, vec!["act_at", "delta", "grid", "guard", "inspect_ansi", "inspect_screen", "steer", "stream_input", "stream_list", "stream_read", "stream_start", "stream_stop", "wait"]);
         assert!(srv.get_tool("tui_look").is_some());
         for removed in ["panes", "input", "tui_input", "tui_stream_start"] {
             assert!(srv.get_tool(removed).is_none(), "unexpected tool {removed}");

@@ -1,6 +1,7 @@
 //! Terminal cell grid. Parses styled viewport rows and persistent ANSI terminal state.
 
 use serde::{Serialize, Deserialize};
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -109,6 +110,45 @@ impl Screen {
             if cell.width == 0 { "" } else if cell.ch.is_empty() { " " } else { cell.ch.as_str() }
         })
         .collect()
+    }
+
+    /// Dump a validated inclusive rectangle as printable rows with SGR styling.
+    pub(crate) fn ansi_rows(&self, [top, left, bottom, right]: crate::region::Rect) -> String {
+        let mut out = String::from("\x1b[0m");
+        let mut style = (DEFAULT_FG, DEFAULT_BG, false, false, false);
+        for row in top..=bottom {
+            if row > top {
+                out.push_str("\r\n");
+            }
+            for col in left..=right {
+                let cell = self.at(row, col);
+                if cell.width == 0 && col > left {
+                    continue;
+                }
+                let next = (cell.fg, cell.bg, cell.bold, cell.dim, cell.underline);
+                if next != style {
+                    out.push_str("\x1b[0");
+                    if cell.bold { out.push_str(";1"); }
+                    if cell.dim { out.push_str(";2"); }
+                    if cell.underline { out.push_str(";4"); }
+                    for (code, rgb, default) in [(38, cell.fg, DEFAULT_FG), (48, cell.bg, DEFAULT_BG)] {
+                        if rgb != default {
+                            write!(out, ";{code};2;{};{};{}", rgb.0, rgb.1, rgb.2).unwrap();
+                        }
+                    }
+                    out.push('m');
+                    style = next;
+                }
+                // A wide glyph that straddles a crop edge occupies one visible cell here.
+                if cell.width == 0 || (cell.width == 2 && col == right) || cell.ch.is_empty() {
+                    out.push(' ');
+                } else {
+                    out.push_str(&cell.ch);
+                }
+            }
+        }
+        out.push_str("\x1b[0m");
+        out
     }
 
     /// Styled viewport rows: one line per row, with SGR styling.
@@ -223,5 +263,38 @@ impl Screen {
         }
         let cursor = frame.get("cursor").and_then(Value::as_array).and_then(|a| Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize)));
         Ok(Screen { cols, rows, cells, cursor })
+    }
+}
+
+#[cfg(test)]
+mod ansi_dump_tests {
+    use super::*;
+
+    #[test]
+    fn replay_preserves_layout_and_supported_styles() {
+        let original = Screen::from_ansi_rows(
+            "A\x1b[2;4;38;2;8;12;63;48;2;37;16;4m界e\u{301} \x1b[0m\n\x1b[1;7mB\x1b[0m",
+            8, 2,
+        );
+        let dump = original.ansi_rows([0, 0, 1, 7]);
+        let mut parser = vt100::Parser::new(2, 8, 0);
+        parser.process(dump.as_bytes());
+        let replay = Screen::from_vt(parser.screen());
+        for (source, output) in original.cells.iter().zip(&replay.cells) {
+            assert_eq!(source.first_char(), output.first_char());
+            if !source.ch.is_empty() { assert_eq!(source.ch, output.ch); }
+            assert_eq!(source.width, output.width);
+            assert_eq!((source.fg, source.bg), (output.fg, output.bg));
+            assert_eq!((source.bold, source.dim, source.underline),
+                       (output.bold, output.dim, output.underline));
+        }
+        assert!(dump.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn cuts_half_glyphs_to_spaces_without_exposing_adjacent_text() {
+        let original = Screen::from_ansi_rows("左X右", 5, 1);
+        assert_eq!(original.ansi_rows([0, 1, 0, 3]), "\x1b[0m X \x1b[0m");
+        assert_eq!(original.ansi_rows([0, 0, 0, 1]), "\x1b[0m左\x1b[0m");
     }
 }

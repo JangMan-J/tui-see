@@ -50,6 +50,9 @@ Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio ser
 | `guard` | Arm, inspect, or stop a bounded background reflex that turns away from walls and specified glyphs. |
 | `delta` | Request a cropped visual change with numbered shapes, cell coordinates, and motion since the previous image observation. |
 | `inspect_screen` | Pass `session_id` to inspect a live grid, or `image_path`, `cols`, and `rows` for a screenshot. Returns numbered shapes, lettered zones, and cell bounds. Request `image: true` for the matching overlay. |
+| `inspect_ansi` | Read styled text rows from a live session. Supply the same `session_id` and optional `region` as for live `inspect_screen`. |
+
+The ANSI snapshot appears once in `content[0].text`, with CRLF between rows. It preserves cell spacing, effective colors, bold, dim and underline. A wide glyph cut by a region boundary appears as a space. The metadata carries the screen dimensions, absolute region, visible cursor within the region and observation `seq`. Only an explicit `inspect_ansi` call returns this dump.
 
 For example, use `inspect_screen` with the session ID to locate a highlighted row. Save the returned `seq`, then call `stream_input` with that ID, `after_seq`, and `"key": "Down"`. Compare the returned update with the previous screen. Object numbers refer to a single inspection. For a mouse-aware program, use a shape’s center as `"click": {"row": 3, "col": 12}`. Cell coordinates start at zero.
 
@@ -57,7 +60,7 @@ A successful input receipt means Tuisee dispatched the action once. The next vis
 
 ### Inspect or follow a region
 
-Pass `region` to `inspect_screen`, `stream_start`, `stream_read`, or `stream_input`. A zone letter such as `"A"` uses the default 3×4 grid. Supply `"zones": "4x6"` to use a different grid. A rectangle such as `[3, 0, 12, 16]` selects inclusive, zero-based **top, left, bottom, right** cell coordinates. Inputs and results use absolute screen coordinates.
+Pass `region` to `inspect_screen`, `inspect_ansi`, `stream_start`, `stream_read`, or `stream_input`. A zone letter such as `"A"` uses the default 3×4 grid. Supply `"zones": "4x6"` to use a different grid. A rectangle such as `[3, 0, 12, 16]` selects inclusive, zero-based **top, left, bottom, right** cell coordinates. Inputs and results use absolute screen coordinates.
 
 For example, after finding a board with `inspect_screen`, use its `cells` rectangle for subsequent observations:
 
