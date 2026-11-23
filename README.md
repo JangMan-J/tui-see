@@ -38,18 +38,19 @@ Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio ser
 
 | Tool | When to use it |
 |---|---|
-| `stream_list` | Discover sessions owned by this MCP server. |
+| `stream_list` | Find live handles in `sessions` and available native tui-test session names in `external_sessions`. |
+| `stream_attach` | Connect by `name` to an already-running tui-test session. Returns its handle and initial visual keyframe. |
 | `stream_start` | Launch a program by passing its executable and arguments as `argv`. Returns a session ID, sequence number, and initial screen. |
 | `stream_read` | Pass the session ID and the last `seq` as `after_seq` to get a change. Omit `after_seq` for the complete current screen. |
 | `stream_input` | Send one named key, literal text, or a cell click to the session. Pass your last `seq` as `after_seq` to receive a compact observation in the same call. |
-| `stream_stop` | Close the session and terminate its program. |
+| `stream_stop` | Release the handle. An owned program terminates. An attached external program keeps running. |
 | `grid` | Read the latest source grid with exact box interiors, active chips, marker IDs, heading, and wall distances. |
 | `wait` | Wait for literal visible text. Checks each incoming terminal frame, including changes between stream deliveries. |
 | `act_at` | Move a visible cursor chip toward a row and column, verifying each arrow step. Optionally send a final key at verified arrival. |
 | `steer` | Guide a moving chip toward a target along unblocked axes. Use `safe_hold` to arm the guard when it arrives. |
 | `guard` | Arm, inspect, or stop a bounded background reflex that turns away from walls and specified glyphs. |
 | `delta` | Request a cropped visual change with numbered shapes, cell coordinates, and motion since the previous image observation. |
-| `inspect_screen` | Pass `session_id` to inspect a live grid, or `image_path`, `cols`, and `rows` for a screenshot. Returns numbered shapes, lettered zones, and cell bounds. Request `image: true` for the matching overlay. |
+| `inspect_screen` | Pass `session_id` to inspect a live grid, or pass `image_path` or `ansi_path` with `cols` and `rows` to inspect an external capture. Returns numbered shapes, lettered zones, and cell bounds. Request `image: true` for the matching overlay. |
 | `inspect_ansi` | Read styled text rows from a live session. Supply the same `session_id` and optional `region` as for live `inspect_screen`. |
 
 The ANSI snapshot appears once in `content[0].text`, with CRLF between rows. It preserves cell spacing, effective colors, bold, dim and underline. A wide glyph cut by a region boundary appears as a space. The metadata carries the screen dimensions, absolute region, visible cursor within the region and observation `seq`. Only an explicit `inspect_ansi` call returns this dump.
@@ -58,9 +59,19 @@ For example, use `inspect_screen` with the session ID to locate a highlighted ro
 
 A successful input receipt means Tuisee dispatched the action once. The next visual change may also include animation or other background activity. If the input call times out waiting for a visible change, continue with `stream_read` to observe later output.
 
+### Inspect or drive an already-running app
+
+Call `stream_list`. If the app is already in `sessions`, use its `session_id`. Otherwise pass its name from `external_sessions` to `stream_attach`, for example `{"name":"demo"}`. Use the returned handle for numbered overlays, ANSI snapshots, cell diffs, keyboard or mouse input, and movement controls. Repeated attachments from the same server reuse the handle. Stopping an attached handle or disconnecting this MCP server leaves the external program running.
+
+When a recording is available, Tuisee can follow its timestamped ANSI events. Otherwise it samples the current styled cells. Changes that occur entirely between samples can be missed.
+
+For a terminal managed elsewhere, use its interactive attach client as the `argv` of `stream_start` when available. This starts a client connected to the original app. The host terminal determines what happens when its client disconnects.
+
+For one observation, give `inspect_screen` a capture made by the terminal or desktop. For example, `{"ansi_path":"/tmp/viewport.ansi","cols":100,"rows":30,"image":true}` recognizes text and adds the numbered overlay. The file contains one UTF-8 row per terminal row and may include ANSI styles. `image_path` accepts a PNG or JPEG with the same cell dimensions. File inspections require no live handle.
+
 ### Inspect or follow a region
 
-Pass `region` to `inspect_screen`, `inspect_ansi`, `stream_start`, `stream_read`, or `stream_input`. A zone letter such as `"A"` uses the default 3×4 grid. Supply `"zones": "4x6"` to use a different grid. A rectangle such as `[3, 0, 12, 16]` selects inclusive, zero-based **top, left, bottom, right** cell coordinates. Inputs and results use absolute screen coordinates.
+Pass `region` to `inspect_screen`, `inspect_ansi`, `stream_start`, `stream_attach`, `stream_read`, or `stream_input`. A zone letter such as `"A"` uses the default 3×4 grid. Supply `"zones": "4x6"` to use a different grid. A rectangle such as `[3, 0, 12, 16]` selects inclusive, zero-based **top, left, bottom, right** cell coordinates. Inputs and results use absolute screen coordinates.
 
 For example, after finding a board with `inspect_screen`, use its `cells` rectangle for subsequent observations:
 
@@ -74,7 +85,7 @@ On `stream_input`, `region` selects what to observe after dispatch. A click stil
 
 ### Mechanical movement
 
-Use the `session_id` returned by `stream_start` for each operation. Choose `act_at` for a cursor that moves one step per key. For example, an agent can request arrival at row 4, column 8, with an optional Enter at the destination. The control loop checks intermediate cells and reports the reason if movement stalls, diverges, or becomes ambiguous.
+Use the `session_id` returned by `stream_start` or `stream_attach` for each operation. Choose `act_at` for a cursor that moves one step per key. For example, an agent can request arrival at row 4, column 8, with an optional Enter at the destination. The control loop checks intermediate cells and reports the reason if movement stalls, diverges, or becomes ambiguous.
 
 Use `steer` for a marker that continues moving after a keypress. The optional guard uses the marker’s observed or retained heading to check the next cell and nearby wall. It tries an unobstructed perpendicular turn and logs actions. The surrounding detected box supplies the default boundary. Optional inclusive `bounds` in the order top, left, bottom, right can narrow the permitted area. Pass the same rectangle as `hold_bounds` to `steer` with `safe_hold: true` to arm it at arrival in the same call. TTL, action limits and explicit stop bound the worker’s lifetime.
 
@@ -97,7 +108,7 @@ Use `frames --record --out frames.ndjson -- ./my-tui` to record a program, `watc
 tuisee stream --cols 82 --rows 30 -- ./my-tui
 ```
 
-Tuisee launches the command in a private [Microsoft tui-test](https://github.com/microsoft/tui-test) terminal. Its timestamped ANSI output feeds a persistent Rust terminal emulator. A program can split an escape sequence across writes, overwrite a previous cell, or switch screen buffers. The private recording grows for the lifetime of the session and is removed when it closes. Output events are the units Tuisee observes. An application can combine several drawing operations in one event.
+Tuisee launches the command in a private [Microsoft tui-test](https://github.com/microsoft/tui-test) terminal. Its timestamped ANSI output feeds a persistent Rust terminal emulator. A program can split an escape sequence across writes, overwrite a previous cell, or switch screen buffers. For a program launched with `stream_start`, the private recording grows for the lifetime of the session and is removed when it closes. Output events are the units Tuisee observes. An application can combine several drawing operations in one event.
 
 The CLI writes one JSON update per line. The first update establishes the viewport. Later updates describe changed cells by position and style, with motion observed between deliveries. Each update reports up to 64 entries per motion list and counts any omitted details. The ordinary delivery interval is at least 200 ms. A quiet screen produces no periodic keyframe. Tuisee sends a fresh baseline when the dimensions change or when encoding the whole screen costs less than describing the changes. An MCP reader can also request a fresh baseline by omitting its sequence number. A reader that falls behind receives the current screen with `resync: true`. Motion history from missed deliveries is unavailable.
 

@@ -37,6 +37,40 @@ pub(crate) fn run_with_input(
     rows: u16,
     cancelled: &AtomicBool,
     on_ready: impl FnOnce(crate::tui_test::InputHandle) -> Result<(), String>,
+    on_source: impl FnMut(&crate::screen::Screen, &Value, u64) -> Result<(), String>,
+    emit: impl FnMut(Value, &dyn Fn() -> Option<Value>, &crate::screen::Screen) -> Result<(), String>,
+) -> Result<(), String> {
+    validate(program, cols, rows)?;
+    drive(
+        cancelled,
+        |on_tick| {
+            crate::tui_test::run_with_input(program, cols, rows, cancelled, on_ready, on_tick)
+        },
+        on_source,
+        emit,
+    )
+}
+
+pub(crate) fn attach_with_input(
+    name: &str,
+    cancelled: &AtomicBool,
+    on_ready: impl FnOnce(crate::tui_test::InputHandle) -> Result<(), String>,
+    on_source: impl FnMut(&crate::screen::Screen, &Value, u64) -> Result<(), String>,
+    emit: impl FnMut(Value, &dyn Fn() -> Option<Value>, &crate::screen::Screen) -> Result<(), String>,
+) -> Result<(), String> {
+    drive(
+        cancelled,
+        |on_tick| crate::tui_test::attach_with_input(name, cancelled, on_ready, on_tick),
+        on_source,
+        emit,
+    )
+}
+
+fn drive(
+    cancelled: &AtomicBool,
+    capture: impl FnOnce(
+        &mut dyn FnMut(Option<crate::screen::Screen>, u64) -> Result<(), String>,
+    ) -> Result<(), String>,
     mut on_source: impl FnMut(&crate::screen::Screen, &Value, u64) -> Result<(), String>,
     mut emit: impl FnMut(
         Value,
@@ -44,34 +78,28 @@ pub(crate) fn run_with_input(
         &crate::screen::Screen,
     ) -> Result<(), String>,
 ) -> Result<(), String> {
-    validate(program, cols, rows)?;
     let mut tracker = crate::vision_stream::Tracker::new();
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
-    let capture = crate::tui_test::run_with_input(
-        program,
-        cols,
-        rows,
-        cancelled,
-        on_ready,
-        |screen, source_ms| {
-            if let Some(screen) = screen {
-                tracker.ingest(screen, source_ms);
-                let (screen, observation) = tracker.latest_observation().expect("ingested a source frame");
-                on_source(screen, observation, source_ms)?;
-            }
-            if let Some(event) = tracker.flush(now_ms()) {
-                emit(
-                    event,
-                    &|| tracker.snapshot(),
-                    tracker
-                        .delivered_screen()
-                        .expect("flushed tracker has a screen"),
-                )?;
-            }
-            Ok(())
-        },
-    );
+    let capture = capture(&mut |screen, source_ms| {
+        if let Some(screen) = screen {
+            tracker.ingest(screen, source_ms);
+            let (screen, observation) = tracker
+                .latest_observation()
+                .expect("ingested a source frame");
+            on_source(screen, observation, source_ms)?;
+        }
+        if let Some(event) = tracker.flush(now_ms()) {
+            emit(
+                event,
+                &|| tracker.snapshot(),
+                tracker
+                    .delivered_screen()
+                    .expect("flushed tracker has a screen"),
+            )?;
+        }
+        Ok(())
+    });
     if let Some(deadline) = tracker.deadline_ms() {
         while now_ms() < deadline && !cancelled.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(

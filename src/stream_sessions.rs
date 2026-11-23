@@ -64,6 +64,8 @@ struct Session {
     worker: Mutex<Option<JoinHandle<()>>>,
     started: Instant,
     argv: Mutex<Vec<String>>,
+    external_name: Option<String>,
+    native_name: Mutex<Option<String>>,
     delta: Mutex<crate::delta::DeltaState>,
     foreground: Mutex<()>,
     guard: Mutex<Option<GuardRun>>,
@@ -80,6 +82,8 @@ impl Session {
             worker: Mutex::new(None),
             started: Instant::now(),
             argv: Mutex::new(Vec::new()),
+            external_name: None,
+            native_name: Mutex::new(None),
             delta: Mutex::new(crate::delta::DeltaState::default()),
             foreground: Mutex::new(()),
             guard: Mutex::new(None),
@@ -274,6 +278,7 @@ impl Session {
             handle.disable();
             return Err("stream stopped".into());
         }
+        *self.native_name.lock().unwrap() = Some(handle.session_name().to_owned());
         *input = Some(handle);
         Ok(())
     }
@@ -463,6 +468,9 @@ pub struct Sessions {
     next_id: AtomicU64,
     closed: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    // Serialize startup through its first baseline, including native-name publication.
+    // This prevents racing attach requests from creating a second controller.
+    creation: Mutex<()>,
 }
 
 impl Sessions {
@@ -473,6 +481,9 @@ impl Sessions {
             let screen = state.source.as_ref().map(|source| &source.screen)
                 .or_else(|| state.latest.as_ref().map(|frame| &frame.screen));
             json!({"session_id":id, "argv":*session.argv.lock().unwrap(),
+                "source":"tui-test", "ownership":if session.external_name.is_some() {"attached"} else {"owned"},
+                "owned":session.external_name.is_none(), "external_name":session.external_name,
+                "native_name":*session.native_name.lock().unwrap(),
                 "cols":screen.map(|screen|screen.cols), "rows":screen.map(|screen|screen.rows),
                 "seq":state.latest.as_ref().map(|frame|frame.seq), "ended":state.ended})
         }).collect();
@@ -483,6 +494,7 @@ impl Sessions {
     pub fn start(&self, argv: Vec<String>, cols: u16, rows: u16, view: Option<View>) -> Result<Value, String> {
         crate::stream::validate(&argv, cols, rows)?;
         if let Some(view) = &view { view.region.resolve(rows as usize, cols as usize, view.zones)?; }
+        let _creation = self.creation.lock().unwrap();
         let id = format!(
             "stream-{}-{}",
             std::process::id(),
@@ -536,6 +548,109 @@ impl Sessions {
                         .unwrap_or("stream did not produce an initial baseline within 10 seconds")
                         .into()),
                     Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
+    /// Bind one controller to an explicitly named existing terminal. The binding
+    /// owns its reader and input handle, never the external program or session.
+    pub fn attach(&self, name: String, view: Option<View>) -> Result<Value, String> {
+        if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+            return Err(
+                "native session name must contain 1..256 bytes without control characters".into(),
+            );
+        }
+        let _creation = self.creation.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err("MCP stream owner is shutting down".into());
+        }
+        // Never create competing controllers for one active native session.
+        // Ended bindings remain inspectable/stoppable, but cannot hide a restart.
+        let existing = sessions
+            .iter()
+            .find(|(_, session)| {
+                let matches = session.external_name.as_deref() == Some(name.as_str())
+                    || session.native_name.lock().unwrap().as_deref() == Some(name.as_str());
+                matches && !session.cancelled.load(Ordering::Acquire) && !session.state.lock().unwrap().ended
+            })
+            .map(|(id, session)| (id.clone(), session.clone()));
+        if let Some((id, session)) = existing {
+            drop(sessions);
+            if session.external_name.is_none() {
+                return Err(format!("native session {name:?} is already owned by {id}; use that session_id instead of attaching (stopping its owned handle terminates the program)"));
+            }
+            let mut value = session.read_view(&id, None, INITIAL_WAIT, view.as_ref())?;
+            value["reused"] = json!(true);
+            value["source"] = json!("tui-test");
+            value["native_name"] = json!(name);
+            value["ownership"] = json!("attached");
+            value["owned"] = json!(false);
+            return Ok(value);
+        }
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(format!(
+                "at most {MAX_SESSIONS} streams may be open; stop an existing stream first"
+            ));
+        }
+        let id = format!(
+            "attached-{}-{}",
+            std::process::id(),
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        );
+        let session = Arc::new(Session {
+            external_name: Some(name.clone()),
+            native_name: Mutex::new(Some(name.clone())),
+            ..Session::new()
+        });
+        let producer = session.clone();
+        let native = name.clone();
+        let worker = std::thread::Builder::new()
+            .name(id.clone())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::stream::attach_with_input(
+                        &native,
+                        &producer.cancelled,
+                        |handle| producer.enable_input(handle),
+                        |screen, observation, source_ms| {
+                            producer.source(screen, observation, source_ms)
+                        },
+                        |update, snapshot, screen| {
+                            let baseline =
+                                snapshot().ok_or("attached stream has no current baseline")?;
+                            producer.publish(update, baseline, screen)
+                        },
+                    )
+                }))
+                .unwrap_or_else(|_| Err("attached stream worker panicked".into()));
+                producer.finish(result);
+            })
+            .map_err(|error| format!("cannot start attached stream worker: {error}"))?;
+        *session.worker.lock().unwrap() = Some(worker);
+        sessions.insert(id.clone(), session.clone());
+        drop(sessions);
+        match session.read_view(&id, None, INITIAL_WAIT, view.as_ref()) {
+            Ok(mut initial) if !initial["update"].is_null() => {
+                initial["reused"] = json!(false);
+                initial["source"] = json!("tui-test");
+                initial["native_name"] = json!(name);
+                initial["ownership"] = json!("attached");
+                initial["owned"] = json!(false);
+                Ok(initial)
+            }
+            result => {
+                self.sessions.lock().unwrap().remove(&id);
+                session.stop();
+                match result {
+                    Err(error) => Err(error),
+                    Ok(value) => Err(value["error"]
+                        .as_str()
+                        .unwrap_or(
+                            "attachment did not produce an initial viewport within 10 seconds",
+                        )
+                        .into()),
                 }
             }
         }
@@ -660,7 +775,9 @@ impl Sessions {
             .remove(id)
             .ok_or_else(|| format!("unknown stream {id}"))?;
         session.stop();
-        Ok(json!({"session_id": id, "stopped": true}))
+        Ok(
+            json!({"session_id": id, "stopped": true, "detached":session.external_name.is_some(), "owned":session.external_name.is_none()}),
+        )
     }
 
     pub fn shutdown(&self) {
@@ -688,6 +805,93 @@ impl Drop for Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_rejects_owned_native_and_reports_ownership_without_an_extra_controller() {
+        let sessions=Sessions::default();
+        let session=Arc::new(Session::new());
+        *session.native_name.lock().unwrap()=Some("native-owned".into());
+        publish(&session,1);
+        sessions.sessions.lock().unwrap().insert("stream-existing".into(),session);
+        let error=sessions.attach("native-owned".into(),None).unwrap_err();
+        assert!(error.contains("stream-existing"));
+        let list=sessions.list();
+        assert_eq!(list["sessions"].as_array().unwrap().len(),1);
+        assert_eq!(list["sessions"][0]["native_name"],"native-owned");
+        assert_eq!(list["sessions"][0]["ownership"],"owned");
+        assert_eq!(list["sessions"][0]["owned"],true);
+    }
+
+    #[test]
+    fn concurrent_attach_requests_reuse_one_active_binding() {
+        let sessions=Arc::new(Sessions::default());
+        let session=Arc::new(Session { external_name:Some("external".into()),native_name:Mutex::new(Some("external".into())),..Session::new() });
+        publish(&session,1);
+        sessions.sessions.lock().unwrap().insert("attached-existing".into(),session);
+        let threads:Vec<_>=(0..4).map(|_| {
+            let sessions=sessions.clone();
+            std::thread::spawn(move ||sessions.attach("external".into(),None).unwrap())
+        }).collect();
+        for thread in threads {
+            let value=thread.join().unwrap();
+            assert_eq!(value["session_id"],"attached-existing");
+            assert_eq!(value["reused"],true);
+            assert_eq!(value["owned"],false);
+        }
+        assert_eq!(sessions.list()["sessions"].as_array().unwrap().len(),1);
+        assert_eq!(sessions.stop("attached-existing").unwrap()["detached"],true);
+    }
+
+    #[test]
+    #[ignore = "requires installed tui-test; owns external fixture and closes it separately"]
+    fn live_attach_is_idempotent_restarts_and_detaches_without_closing_native_session() {
+        use std::{path::PathBuf,process::Command,time::{SystemTime,UNIX_EPOCH}};
+        struct Native { binary:PathBuf,name:String }
+        impl Native {
+            fn command(&self,args:&[&str])->Value {
+                let result=Command::new(&self.binary).args(["--session",&self.name,"--json"]).args(args).output().unwrap();
+                assert!(result.status.success(),"{}{}",String::from_utf8_lossy(&result.stdout),String::from_utf8_lossy(&result.stderr));
+                let value:Value=serde_json::from_slice(&result.stdout).unwrap();
+                assert_ne!(value["ok"],false);
+                value.get("data").cloned().unwrap_or(value)
+            }
+        }
+        impl Drop for Native {
+            fn drop(&mut self) { let _=Command::new(&self.binary).args(["--session",&self.name,"close"]).output(); }
+        }
+        let binary=std::env::var_os("TUI_TEST_BIN").map(PathBuf::from).or_else(||std::env::var_os("HOME").map(|home|PathBuf::from(home).join(".local/bin/tui-test")).filter(|path|path.is_file())).unwrap_or_else(||"tui-test".into());
+        let native=Native { binary,name:format!("tuisee-attach-test-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()) };
+        native.command(&["run","--cols","30","--rows","5","--","bash","-c","printf 'READY\\n'; cat"]);
+        let sessions=Arc::new(Sessions::default());
+        let threads:Vec<_>=(0..2).map(|_| {
+            let sessions=sessions.clone();let name=native.name.clone();
+            std::thread::spawn(move ||sessions.attach(name,None).unwrap())
+        }).collect();
+        let values:Vec<_>=threads.into_iter().map(|thread|thread.join().unwrap()).collect();
+        let id=values[0]["session_id"].as_str().unwrap().to_owned();
+        assert_eq!(values[1]["session_id"],id);
+        assert_ne!(values[0]["reused"],values[1]["reused"]);
+        sessions.input(&id,None,Some("HELLO"),None,None,1000,None).unwrap();
+        assert_eq!(sessions.wait(&id,"HELLO",1000).unwrap()["matched"],true);
+        sessions.input(&id,Some("Enter"),None,None,None,0,None).unwrap();
+        native.command(&["key","press","Ctrl+D"]);
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while !sessions.sessions.lock().unwrap()[&id].state.lock().unwrap().ended {
+            assert!(Instant::now()<deadline,"external exit was not observed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        native.command(&["restart","--graceful-timeout","0"]);
+        let next=sessions.attach(native.name.clone(),None).unwrap();
+        let next_id=next["session_id"].as_str().unwrap();
+        assert_ne!(next_id,id);
+        assert_eq!(sessions.stop(&id).unwrap()["detached"],true);
+        assert!(native.command(&["state"])["exited"].is_null());
+        assert_eq!(sessions.stop(next_id).unwrap()["detached"],true);
+        assert!(native.command(&["state"])["exited"].is_null());
+        sessions.attach(native.name.clone(),None).unwrap();
+        sessions.shutdown();
+        assert!(native.command(&["state"])["exited"].is_null());
+    }
 
     fn publish(session: &Session, seq: u64) {
         session

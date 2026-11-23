@@ -152,6 +152,37 @@ impl Screen {
     }
 
     /// Styled viewport rows: one line per row, with SGR styling.
+    pub(crate) fn read_ansi_viewport(path: &std::path::Path, cols: usize, rows: usize) -> Result<Screen, String> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        const MAX_BYTES: u64 = 8 * 1024 * 1024;
+        if cols == 0 || rows == 0 || cols.checked_mul(rows).is_none_or(|cells| cells > 40_000) {
+            return Err("ANSI dimensions must be positive and fit within 40000 cells".into());
+        }
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK)
+            .open(path).map_err(|e| format!("open ANSI viewport {}: {e}", path.display()))?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("ansi_path must be a regular file containing UTF-8 viewport rows".into());
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_BYTES { return Err("ANSI viewport exceeds 8 MiB".into()); }
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("invalid UTF-8 viewport: {e}"))?;
+        // Row-exporting terminals use both LF and CRLF. Address each row at column zero
+        // while allowing an SGR style or DEC character set to continue across rows.
+        let mut parser = vt100::Parser::new(rows as u16, cols as u16, 0);
+        parser.process(b"\x1b[?7l");
+        let mut graphics = crate::tui_test::DecGraphics::default();
+        for (row, line) in text.lines().take(rows).enumerate() {
+            parser.process(format!("\x1b[{};1H", row + 1).as_bytes());
+            parser.process(&graphics.translate(line.as_bytes()));
+        }
+        let mut screen = Screen::from_vt(parser.screen());
+        screen.cursor = None;
+        Ok(screen)
+    }
+
+    /// Styled viewport rows: one line per row, with SGR styling.
     /// Each line is placed at its own row with attributes reset, so a row cannot bleed into the next.
     pub fn from_ansi_rows(text: &str, cols: usize, rows: usize) -> Screen {
         let mut parser = vt100::Parser::new(rows as u16, cols as u16, 0);

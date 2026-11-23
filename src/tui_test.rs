@@ -1,10 +1,10 @@
-//! Live ANSI frames from an owned tui-test session's automatically flushed cast.
+//! Live terminal frames and input from owned or explicitly attached tui-test sessions.
 
 use crate::screen::Screen;
 use serde_json::Value;
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{Read, Seek},
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -18,15 +18,20 @@ use std::{
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
-/// Input authority for exactly one owned capture. Only its source can create it.
+/// Input authority for exactly one capture. Only its source can create it.
 #[derive(Clone)]
 pub(crate) struct InputHandle {
     binary: PathBuf,
     session: String,
     enabled: Arc<Mutex<bool>>,
+    identity: Option<(u64, Option<u64>)>,
 }
 
 impl InputHandle {
+    pub(crate) fn session_name(&self) -> &str {
+        &self.session
+    }
+
     /// Prevent future input, waiting for any input already being dispatched.
     pub(crate) fn disable(&self) {
         *self
@@ -71,6 +76,13 @@ impl InputHandle {
             .map_err(|_| "input session lock failed")?;
         if !*enabled {
             return Err("capture session is no longer accepting input".into());
+        }
+        if let Some(identity) = self.identity {
+            if native_identity(&self.binary, &self.session, None)? != identity {
+                return Err(
+                    "attached session was replaced; attach the new session explicitly".into(),
+                );
+            }
         }
         if let Some((row, col)) = click {
             let size = command(
@@ -151,6 +163,25 @@ fn validate_key(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn find_binary() -> Result<PathBuf, String> {
+    Ok(if let Some(path) = std::env::var_os("TUI_TEST_BIN") {
+        PathBuf::from(path)
+    } else {
+        std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("tui-test"))
+                    .find(|path| path.is_file())
+            })
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local/bin/tui-test"))
+                    .filter(|path| path.is_file())
+            })
+            .ok_or("tui-test is required: install it or set TUI_TEST_BIN")?
+    })
+}
+
 struct Session {
     binary: PathBuf,
     name: String,
@@ -161,22 +192,7 @@ struct Session {
 
 impl Session {
     fn new() -> Result<Self, String> {
-        let binary = if let Some(path) = std::env::var_os("TUI_TEST_BIN") {
-            PathBuf::from(path)
-        } else {
-            std::env::var_os("PATH")
-                .and_then(|path| {
-                    std::env::split_paths(&path)
-                        .map(|dir| dir.join("tui-test"))
-                        .find(|path| path.is_file())
-                })
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(|home| PathBuf::from(home).join(".local/bin/tui-test"))
-                        .filter(|path| path.is_file())
-                })
-                .ok_or("tui-test is required: install it or set TUI_TEST_BIN")?
-        };
+        let binary = find_binary()?;
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -209,6 +225,7 @@ impl Session {
             binary: self.binary.clone(),
             session: self.name.clone(),
             enabled: self.input_enabled.clone(),
+            identity: None,
         }
     }
 
@@ -331,7 +348,7 @@ enum AnsiState {
 /// vt100 ignores DEC character sets and REP. Normalize their printable glyphs
 /// before parsing, without rewriting parameters or strings such as OSC titles.
 #[derive(Default)]
-struct DecGraphics {
+pub(crate) struct DecGraphics {
     sets: [bool; 4],
     active: usize,
     single: Option<usize>,
@@ -343,7 +360,7 @@ struct DecGraphics {
 }
 
 impl DecGraphics {
-    fn translate(&mut self, input: &[u8]) -> Vec<u8> {
+    pub(crate) fn translate(&mut self, input: &[u8]) -> Vec<u8> {
         let mut output = Vec::with_capacity(input.len());
         for &byte in input {
             let mut glyph = None;
@@ -501,6 +518,7 @@ struct Cast {
     pending: Vec<u8>,
     header: bool,
     emitted: bool,
+    snapshot_only: bool,
     last_ms: u64,
 }
 
@@ -512,6 +530,7 @@ impl Cast {
             pending: Vec::new(),
             header: false,
             emitted: false,
+            snapshot_only: false,
             last_ms: 0,
         }
     }
@@ -569,7 +588,11 @@ impl Cast {
         // separate wall clock and must not distort motion between output events.
         self.last_ms = self.last_ms.max((seconds * 1000.0) as u64);
         self.emitted = true;
-        callback(Some(Screen::from_vt(self.parser.screen())), self.last_ms)
+        if self.snapshot_only {
+            callback(None, self.last_ms)
+        } else {
+            callback(Some(Screen::from_vt(self.parser.screen())), self.last_ms)
+        }
     }
 
     fn drain(
@@ -648,6 +671,349 @@ fn validate_size(cols: u16, rows: u16) -> Result<(), String> {
         Err("terminal dimensions must be nonzero and contain at most 40,000 cells".into())
     } else {
         Ok(())
+    }
+}
+
+/// Native discovery does not start a daemon or open a terminal.
+pub(crate) fn list_sessions() -> Result<Value, String> {
+    command(&find_binary()?, "default", &["sessions".into()], None)
+}
+
+fn native_identity(
+    binary: &std::path::Path,
+    name: &str,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(u64, Option<u64>), String> {
+    let status = command(binary, name, &["daemon".into(), "status".into()], cancelled)?;
+    Ok((
+        status["pid"]
+            .as_u64()
+            .ok_or("tui-test daemon did not report its identity")?,
+        status["shell_pid"].as_u64(),
+    ))
+}
+
+fn rgb(value: &Value) -> Option<crate::screen::Rgb> {
+    let text = value.as_str()?.strip_prefix('#')?;
+    if text.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(text, 16).ok()?;
+    Some(crate::screen::Rgb(
+        (value >> 16) as u8,
+        (value >> 8) as u8,
+        value as u8,
+    ))
+}
+
+fn native_color(value: &Value, colors: &Value, foreground: bool) -> crate::screen::Rgb {
+    // Default is a terminal attribute, not an explicit RGB fill. Normalize it
+    // exactly like Screen::from_vt so theme colors do not become false chips.
+    if value.as_str() == Some("default") {
+        return if foreground { crate::screen::DEFAULT_FG } else { crate::screen::DEFAULT_BG };
+    }
+    if let Some(index) = value.as_u64().and_then(|n| u8::try_from(n).ok()) {
+        return rgb(&colors["palette"][index.to_string()])
+            .unwrap_or_else(|| crate::screen::palette(index));
+    }
+    rgb(value)
+        .or_else(|| {
+            rgb(&colors[if foreground {
+                "foreground"
+            } else {
+                "background"
+            }])
+        })
+        .unwrap_or(if foreground {
+            crate::screen::DEFAULT_FG
+        } else {
+            crate::screen::DEFAULT_BG
+        })
+}
+
+fn native_screen(state: &Value, cells: &Value) -> Result<Screen, String> {
+    let cols = dimension(state, "cols")?;
+    let rows = dimension(state, "rows")?;
+    validate_size(cols, rows)?;
+    let (cols, rows) = (usize::from(cols), usize::from(rows));
+    let values = cells["cells"]
+        .as_array()
+        .ok_or("tui-test did not report cells")?;
+    if values.len() != cols * rows {
+        return Err("tui-test viewport changed during cell capture".into());
+    }
+    let mut output = vec![crate::screen::Cell::default(); cols * rows];
+    let mut seen = vec![false; cols * rows];
+    for value in values {
+        let col = value["x"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n < cols)
+            .ok_or("invalid native cell column")?;
+        let row = value["y"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n < rows)
+            .ok_or("invalid native cell row")?;
+        let index = row * cols + col;
+        if seen[index] {
+            return Err("duplicate native terminal cell".into());
+        }
+        seen[index] = true;
+        let mut fg = native_color(&value["fg"], &state["colors"], true);
+        let mut bg = native_color(&value["bg"], &state["colors"], false);
+        if value["inverse"] == true {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if value["invisible"] == true {
+            fg = bg;
+        }
+        let ch = value["char"]
+            .as_str()
+            .ok_or("native cell has no text")?
+            .to_string();
+        output[index] = crate::screen::Cell {
+            ch,
+            width: 1,
+            fg,
+            bg,
+            bold: value["bold"] == true,
+            dim: value["dim"] == true,
+            underline: value["underline"] == true,
+        };
+    }
+    // Native cells encode wide continuations as empty text. Use the same width
+    // parser as cast capture to distinguish them from ordinary blank cells.
+    let mut widths = std::collections::HashMap::new();
+    for row in 0..rows {
+        for col in 0..cols {
+            let index = row * cols + col;
+            if output[index].width == 0 {
+                continue;
+            }
+            let wide = *widths.entry(output[index].ch.clone()).or_insert_with(|| {
+                let mut parser = vt100::Parser::new(1, 4, 0);
+                parser.process(output[index].ch.as_bytes());
+                parser
+                    .screen()
+                    .cell(0, 0)
+                    .is_some_and(|cell| cell.is_wide())
+            });
+            if wide && col + 1 < cols && output[index + 1].ch.is_empty() {
+                output[index].width = 2;
+                output[index + 1].width = 0;
+            }
+        }
+    }
+    let cursor = if state["cursor"]["visible"] == false {
+        None
+    } else {
+        state["cursor"]["y"]
+            .as_u64()
+            .zip(state["cursor"]["x"].as_u64())
+            .filter(|(row, col)| *row < rows as u64 && *col < cols as u64)
+            .map(|(row, col)| (row as usize, col as usize))
+    };
+    Ok(Screen {
+        cols,
+        rows,
+        cells: output,
+        cursor,
+    })
+}
+
+fn snapshot(
+    binary: &std::path::Path,
+    name: &str,
+    cancelled: &AtomicBool,
+) -> Result<(Screen, bool), String> {
+    // Resize can race the two native read commands. Retry a coherent viewport,
+    // never an input operation, and keep malformed responses bounded.
+    let mut last_error = String::new();
+    for _ in 0..3 {
+        let state = command(binary, name, &["state".into()], Some(cancelled))?;
+        let cols = dimension(&state, "cols")?;
+        let rows = dimension(&state, "rows")?;
+        validate_size(cols, rows)?;
+        let cells = match command(
+            binary,
+            name,
+            &[
+                "cells".into(),
+                "0".into(),
+                "0".into(),
+                cols.to_string(),
+                rows.to_string(),
+            ],
+            Some(cancelled),
+        ) {
+            Ok(cells) => cells,
+            Err(error) => {
+                last_error = error;
+                continue;
+            }
+        };
+        match native_screen(&state, &cells) {
+            Ok(screen) => {
+                return Ok((
+                    screen,
+                    !state["exited"].is_null() || !state["exit_signal"].is_null(),
+                ));
+            }
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
+}
+
+struct RevokeInput(InputHandle);
+impl Drop for RevokeInput {
+    fn drop(&mut self) {
+        self.0.disable();
+    }
+}
+
+/// Observe and control an existing native terminal without owning its lifetime.
+/// Returning, cancellation, callback failure and unwinding revoke input only.
+pub(crate) fn attach_with_input(
+    name: &str,
+    cancelled: &AtomicBool,
+    on_ready: impl FnOnce(InputHandle) -> Result<(), String>,
+    mut on_tick: impl FnMut(Option<Screen>, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let binary = find_binary()?;
+    let names = command(&binary, "default", &["sessions".into()], Some(cancelled))?;
+    if !names["sessions"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|value| value.as_str() == Some(name)))
+    {
+        return Err(format!("unknown tui-test session {name:?}"));
+    }
+    let identity = native_identity(&binary, name, Some(cancelled))?;
+    let (mut initial, mut ended) = snapshot(&binary, name, cancelled)?;
+    let handle = InputHandle {
+        binary: binary.clone(),
+        session: name.into(),
+        enabled: Arc::new(Mutex::new(true)),
+        identity: Some(identity),
+    };
+    let _revoke = RevokeInput(handle.clone());
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    on_ready(handle)?;
+    // An automatic recording, when present, begins at program startup. Replay
+    // silently to its tail, then expose only the current baseline and new events.
+    let recording = std::env::var_os("HOME")
+        .filter(|_| std::path::Path::new(name).components().count() == 1)
+        .and_then(|home| {
+            fs::read_to_string(
+                PathBuf::from(home)
+                    .join(".tui-test")
+                    .join(format!("{name}.recording")),
+            )
+            .ok()
+        })
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty());
+    let mut cast_file = recording
+        .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.is_file()))
+        .and_then(|path| File::open(path).ok())
+        .filter(|file| {
+            file.metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= 64 * 1024 * 1024)
+        });
+    let mut cast = Cast::new(initial.cols as u16, initial.rows as u16);
+    if let Some(file) = &mut cast_file {
+        let end = file.metadata().map_err(|error| error.to_string())?.len();
+        let warmup = Instant::now();
+        cast.snapshot_only = true;
+        let replay = (|| {
+            while file.stream_position().map_err(|error| error.to_string())? < end {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                cast.drain(file, false, cancelled, &mut |_, _| {
+                    if warmup.elapsed() > Duration::from_secs(1) {
+                        Err("recording warm-up budget elapsed".into())
+                    } else { Ok(()) }
+                })?;
+            }
+            Ok::<_, String>(())
+        })();
+        cast.snapshot_only = false;
+        if replay.is_err() || !cast.emitted {
+            cast_file = None;
+            if !cancelled.load(Ordering::Relaxed) {
+                (initial, ended) = snapshot(&binary, name, cancelled)?;
+            }
+        }
+    }
+    if cancelled.load(Ordering::Relaxed) { return Ok(()); }
+    if native_identity(&binary, name, Some(cancelled))? != identity {
+        return Err("attached session was replaced".into());
+    }
+    let base_ms = cast.last_ms;
+    let mut last = if cast_file.is_some() {
+        Screen::from_vt(cast.parser.screen())
+    } else {
+        initial
+    };
+    on_tick(Some(last.clone()), 0)?;
+    if ended {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let mut next_identity = Instant::now();
+    let result = (|| {
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if Instant::now() >= next_identity {
+                if native_identity(&binary, name, Some(cancelled))? != identity {
+                    return Err("attached session was replaced".into());
+                }
+                if let Some(file) = &mut cast_file {
+                    let state = command(&binary, name, &["state".into()], Some(cancelled))?;
+                    if !state["exited"].is_null() || !state["exit_signal"].is_null() {
+                        cast.drain(file, true, cancelled, &mut |screen, at| {
+                            on_tick(screen, at.saturating_sub(base_ms))
+                        })?;
+                        return Ok(());
+                    }
+                }
+                next_identity = Instant::now() + Duration::from_millis(100);
+            }
+            if let Some(file) = &mut cast_file {
+                cast.drain(file, false, cancelled, &mut |screen, at| {
+                    on_tick(screen, at.saturating_sub(base_ms))
+                })?;
+            } else {
+                let (current, ended) = snapshot(&binary, name, cancelled)?;
+                if native_identity(&binary, name, Some(cancelled))? != identity {
+                    return Err("attached session was replaced".into());
+                }
+                if current.cols != last.cols
+                    || current.rows != last.rows
+                    || current.cells != last.cells
+                    || current.cursor != last.cursor
+                {
+                    on_tick(Some(current.clone()), started.elapsed().as_millis() as u64)?;
+                    last = current;
+                }
+                if ended {
+                    return Ok(());
+                }
+            }
+            on_tick(None, started.elapsed().as_millis() as u64)?;
+            thread::sleep(Duration::from_millis(25));
+        }
+    })();
+    if cancelled.load(Ordering::Relaxed) {
+        Ok(())
+    } else {
+        result
     }
 }
 
@@ -756,6 +1122,165 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recording_warmup_reconstructs_without_materializing_historical_frames() {
+        let mut cast = Cast::new(8, 2);
+        cast.snapshot_only = true;
+        let mut callbacks = 0;
+        let mut replay = |screen: Option<Screen>, _| {
+            assert!(screen.is_none());
+            callbacks += 1;
+            Ok(())
+        };
+        cast.line(br#"{"version":2,"width":8,"height":2}"#, &mut replay).unwrap();
+        cast.line(br#"[0.001,"o","hello"]"#, &mut replay).unwrap();
+        cast.line(br#"[0.002,"o","!"]"#, &mut replay).unwrap();
+        assert_eq!(callbacks, 2);
+        assert!(Screen::from_vt(cast.parser.screen()).text(0, 0, 7).starts_with("hello!"));
+    }
+
+    #[test]
+    fn native_terminal_defaults_do_not_become_background_chips() {
+        let state=serde_json::json!({"cols":6,"rows":3,"cursor":{"visible":false},
+            "colors":{"foreground":"#c0c0c0","background":"#000000","palette":{}}});
+        let cells:Vec<_>=(0..3).flat_map(|row|(0..6).map(move |col|serde_json::json!({
+            "x":col,"y":row,"char":if row==1 && col==1 {"x"} else {" "},
+            "fg":"default","bg":"default","inverse":row==1 && col==1
+        }))).collect();
+        let screen=native_screen(&state,&serde_json::json!({"cells":cells})).unwrap();
+        let observation=crate::eye::describe(&screen);
+        let chips=observation["chips"].as_array().unwrap();
+        assert_eq!(chips.len(),1,"native default background became chips: {observation}");
+        assert_eq!(chips[0]["rect"],serde_json::json!([1,1,1,1]));
+        assert_eq!(screen.at(0,0).fg,crate::screen::DEFAULT_FG);
+        assert_eq!(screen.at(0,0).bg,crate::screen::DEFAULT_BG);
+        assert_eq!(screen.at(1,1).fg,crate::screen::DEFAULT_BG);
+        assert_eq!(screen.at(1,1).bg,crate::screen::DEFAULT_FG);
+    }
+
+    #[test]
+    fn native_cells_preserve_wide_graphemes_effective_style_and_hidden_cursor() {
+        let state = serde_json::json!({"cols":4,"rows":1,"cursor":{"x":3,"y":0,"visible":false},
+            "colors":{"foreground":"#123456","background":"#010203","palette":{"1":"#abcdef"}}});
+        let cell = |x, ch, fg, bg, inverse| serde_json::json!({"x":x,"y":0,"char":ch,"fg":fg,"bg":bg,"inverse":inverse,"bold":true,"dim":true,"underline":true});
+        let values = serde_json::json!({"cells":[cell(0,"界",serde_json::json!(1),serde_json::json!("default"),true),
+            cell(1,"",serde_json::json!(1),serde_json::json!("default"),true),
+            cell(2,"é",serde_json::json!("default"),serde_json::json!("#ff0000"),false),
+            cell(3," ",serde_json::json!("default"),serde_json::json!("default"),false)]});
+        let screen = native_screen(&state, &values).unwrap();
+        assert_eq!(screen.at(0, 0).width, 2);
+        assert_eq!(screen.at(0, 1).width, 0);
+        assert_eq!(screen.at(0, 2).ch, "é");
+        assert_eq!(screen.at(0, 0).fg, crate::screen::DEFAULT_BG);
+        assert_eq!(screen.at(0, 0).bg, crate::screen::Rgb(171, 205, 239));
+        assert_eq!(screen.at(0, 2).fg, crate::screen::DEFAULT_FG);
+        assert!(screen.at(0, 0).bold && screen.at(0, 0).dim && screen.at(0, 0).underline);
+        assert_eq!(screen.cursor, None);
+        assert!(native_screen(&state, &serde_json::json!({"cells":[]})).is_err());
+        let mut repeated = values.clone();
+        repeated["cells"][3]["x"] = serde_json::json!(0);
+        assert!(native_screen(&state, &repeated).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires installed tui-test and python3; creates and finally closes its own fixture sessions"]
+    fn live_attach_observes_input_and_detaches_without_closing_external_session() {
+        use std::cell::RefCell;
+        assert!(
+            attach_with_input(
+                "tuisee-no-such-attach-fixture",
+                &AtomicBool::new(false),
+                |_| Ok(()),
+                |_, _| Ok(())
+            )
+            .is_err()
+        );
+        for recorded in [false, true] {
+            let mut fixture = Session::new().unwrap();
+            let mut args = vec!["run".into()];
+            if recorded {
+                let config = fixture.directory.join("config.toml");
+                fs::write(&config,"[recording]\ndirectory = \"casts\"\n[trace]\nmode = \"on\"\ndirectory = \"traces\"\n").unwrap();
+                args.extend(["--config".into(), config.to_string_lossy().into_owned()]);
+            }
+            args.extend(["--cols".into(),"40".into(),"--rows".into(),"6".into(),"--".into(),"python3".into(),"-u".into(),"-c".into(),
+                "import os,tty,time;tty.setraw(0);os.write(1,b'READY');ch=os.read(0,1);os.write(1,b' GOT:'+ch);time.sleep(60)".into()]);
+            fixture.active = true;
+            fixture.command(&args, None).unwrap();
+            let cancelled = AtomicBool::new(false);
+            let handle = RefCell::new(None::<InputHandle>);
+            let mut sent = false;
+            let mut observed = false;
+            let began = Instant::now();
+            attach_with_input(
+                &fixture.name,
+                &cancelled,
+                |input| {
+                    *handle.borrow_mut() = Some(input);
+                    Ok(())
+                },
+                |screen, _| {
+                    if began.elapsed() > Duration::from_secs(10) {
+                        return Err("attach fixture timed out".into());
+                    }
+                    if let Some(screen) = screen {
+                        let text = (0..screen.rows)
+                            .map(|row| screen.text(row, 0, screen.cols - 1))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !sent && text.contains("READY") {
+                            handle
+                                .borrow()
+                                .as_ref()
+                                .unwrap()
+                                .dispatch(None, Some("x"), None)?;
+                            sent = true;
+                        }
+                        if text.contains("GOT:x") {
+                            observed = true;
+                            cancelled.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(observed, "recorded={recorded}");
+            assert!(
+                handle
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .dispatch(Some("Enter"), None, None)
+                    .is_err()
+            );
+            assert!(fixture.command(&["state".into()], None).unwrap()["exited"].is_null());
+            let error_handle = RefCell::new(None::<InputHandle>);
+            assert!(
+                attach_with_input(
+                    &fixture.name,
+                    &AtomicBool::new(false),
+                    |input| {
+                        *error_handle.borrow_mut() = Some(input);
+                        Ok(())
+                    },
+                    |_, _| Err("consumer failed".into())
+                )
+                .is_err()
+            );
+            assert!(
+                error_handle
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .dispatch(Some("Enter"), None, None)
+                    .is_err()
+            );
+            assert!(fixture.command(&["state".into()], None).unwrap()["exited"].is_null());
+            fixture.close().unwrap();
+        }
+    }
+
+    #[test]
     fn input_validates_named_keys_and_revokes_all_clones() {
         for key in ["Up", "Ctrl+C", "Shift+Tab", "F12", "a", "Alt+界"] {
             validate_key(key).unwrap();
@@ -775,6 +1300,7 @@ mod tests {
             binary: "not-an-executable".into(),
             session: "test".into(),
             enabled: Arc::new(Mutex::new(true)),
+            identity: None,
         };
         let clone = input.clone();
         assert!(input.dispatch(None, None, None).is_err());

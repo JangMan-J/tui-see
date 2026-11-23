@@ -17,7 +17,7 @@ import threading
 import time
 
 
-TOOLS = {"inspect_ansi", "inspect_screen", "stream_start", "stream_read", "stream_input", "stream_stop",
+TOOLS = {"inspect_ansi", "inspect_screen", "stream_start", "stream_attach", "stream_read", "stream_input", "stream_stop",
          "stream_list", "grid", "delta", "wait", "act_at", "steer", "guard"}
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -72,8 +72,8 @@ class Client:
             return message["result"]
 
 
-def call_tool(client, name, **arguments):
-    response = client.request("tools/call", {"name": name, "arguments": arguments})
+def call_tool(client, tool_name, **arguments):
+    response = client.request("tools/call", {"name": tool_name, "arguments": arguments})
     assert not response.get("isError", False), response
     return response
 
@@ -548,6 +548,119 @@ def check_regions(client):
         assert call("stream_stop", session_id=session)["stopped"]
 
 
+def check_ansi_file(client):
+    before = call_tool(client, "stream_list")["structuredContent"]["sessions"]
+    with tempfile.TemporaryDirectory(prefix="tuisee-ansi-check-") as directory:
+        path = Path(directory) / "screen.ansi"
+        path.write_text("┌─────┐\r\n│  \x1b[43mX\x1b[0m  │\r\n└─────┘")
+        result = call_tool(client, "inspect_screen", ansi_path=str(path), cols=20, rows=5)
+        data = result["structuredContent"]
+        assert (data["cols"], data["rows"]) == (20, 5), data
+        assert any(obj["kind"] == "box" and obj["cells"] == [0, 0, 2, 6] for obj in data["objects"]), data
+        assert any(obj["kind"] == "chip" and obj["cells"] == [1, 3, 1, 3] and obj["text"] == "X"
+                   for obj in data["objects"]), data
+        assert not any(item["type"] == "image" for item in result["content"]), result
+        cropped = call_tool(client, "inspect_screen", ansi_path=str(path), cols=20, rows=5,
+                            region=[1, 2, 1, 4], image=True)
+        assert cropped["structuredContent"]["region"] == [1, 2, 1, 4], cropped["structuredContent"]
+        png_size(cropped)
+    assert call_tool(client, "stream_list")["structuredContent"]["sessions"] == before
+
+
+def check_attach(client, server, environment, timeout):
+    """Attach to a real native session without taking ownership of its lifetime."""
+    native = os.environ.get("TUI_TEST_BIN") or shutil.which("tui-test")
+    assert native, "tui-test executable is required for external attach verification"
+    name = f"tuisee-attach-check-{os.getpid()}-{time.time_ns()}"
+
+    def command(*arguments):
+        result = subprocess.run([native, "--json", "--session", name, *arguments],
+                                capture_output=True, timeout=timeout, check=True)
+        return json.loads(result.stdout)
+
+    def call(tool_name, **arguments):
+        return call_tool(client, tool_name, **arguments)["structuredContent"]
+
+    def alive():
+        listing = command("sessions")
+        assert name in listing["sessions"], listing
+        state = command("state")
+        assert state["data"]["exited"] is None, state
+
+    observer = None
+    attached = None
+    try:
+        # This launch uses tui-test's normal configuration and default recording
+        # behavior. It does not pass a tuisee capture config or recording path.
+        command("run", "--cols", "40", "--rows", "12", sys.executable,
+                str(ROOT / "tests/fixtures/owned_session.py"), "--regional")
+        listing = call("stream_list")
+        assert name in listing["external_sessions"], listing
+        first = call("stream_attach", name=name)
+        attached = first["session_id"]
+        assert first["ownership"] == "attached" and first["owned"] is False, first
+        same = call("stream_attach", name=name)
+        assert same["session_id"] == attached and same["reused"], (first, same)
+        listed = next(item for item in call("stream_list")["sessions"] if item["session_id"] == attached)
+        assert listed["native_name"] == name and listed["ownership"] == "attached", listed
+        assert call("wait", session_id=attached, contains="READY", timeout_ms=2000)["matched"]
+        state = apply_update(first["update"])
+        for _ in range(5):
+            if state["cells"][3 * 40 + 3][0] == "X":
+                break
+            read = call("stream_read", session_id=attached, after_seq=state["seq"], timeout_ms=2000)
+            assert read["update"], read
+            state = apply_update(read["update"], state)
+        assert state["cells"][3 * 40 + 3][0] == "X", state
+        inspected = call("inspect_screen", session_id=attached, region=[1, 1, 5, 13])
+        assert any(obj["kind"] == "chip" and obj["cells"] == [3, 3, 3, 3] for obj in inspected["objects"]), inspected
+        moved = call("stream_input", session_id=attached, key="Right", after_seq=state["seq"], timeout_ms=2000)
+        assert moved["dispatched"] and moved["update"], moved
+        state = apply_update(moved["update"], state)
+        assert state["cells"][3 * 40 + 3][0] == " " and state["cells"][3 * 40 + 4][0] == "X", state
+        ansi = call_tool(client, "inspect_ansi", session_id=attached, region=[3, 2, 3, 6])
+        text = re.sub(r"\x1b\[[0-9;]*m", "", ansi["content"][0]["text"])
+        assert text == "  X  ", repr(text)
+        assert call("stream_stop", session_id=attached)["stopped"]
+        attached = None
+        alive()
+
+        # A second MCP server attaches, then disconnects while still attached.
+        # The original server can subsequently reattach and visibly move back.
+        observer = subprocess.Popen([server["command"], *server["args"]], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment)
+        second = Client(observer, timeout)
+        second.request("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                                     "clientInfo": {"name": "attach-disconnect-check", "version": "1"}})
+        second.notify("notifications/initialized")
+        call_tool(second, "stream_attach", name=name)
+        observer.stdin.close()
+        observer.wait(timeout=3)
+        second.reader.join(timeout=2)
+        observer.stdout.close()
+        alive()
+        again = call("stream_attach", name=name)
+        attached = again["session_id"]
+        restored = call("stream_input", session_id=attached, key="Left", timeout_ms=2000)
+        assert restored["update"], restored
+        state = apply_update(restored["update"])
+        assert state["cells"][3 * 40 + 3][0] == "X", state
+        assert call("stream_stop", session_id=attached)["stopped"]
+        attached = None
+        alive()
+    finally:
+        if attached:
+            call("stream_stop", session_id=attached)
+        if observer is not None and observer.poll() is None:
+            observer.terminate()
+            try:
+                observer.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                observer.kill()
+                observer.wait()
+        command("close")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", default=str(ROOT / "target/release/tuisee"))
@@ -591,19 +704,22 @@ def main():
             assert not listing.get("nextCursor"), "unexpected tools pagination"
             schemas = {tool["name"]: tool["inputSchema"] for tool in listing["tools"]}
             look_schema = schemas["inspect_screen"]
-            assert [set(branch["required"]) for branch in look_schema["oneOf"]] == [
-                {"session_id"}, {"image_path", "cols", "rows"},
-            ]
+            assert {frozenset(branch["required"]) for branch in look_schema["oneOf"]} == {
+                frozenset({"session_id"}), frozenset({"image_path", "cols", "rows"}),
+                frozenset({"ansi_path", "cols", "rows"}),
+            }
             assert {tuple(branch["required"]) for branch in schemas["stream_input"]["oneOf"]} == {
                 ("key",), ("text",), ("click",),
             }
-            assert {"session_id", "image_path", "cols", "rows"} <= set(look_schema["properties"]), look_schema
+            assert {"session_id", "image_path", "ansi_path", "cols", "rows"} <= set(look_schema["properties"]), look_schema
             assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
+            check_ansi_file(client)
             check_stream(client)
             check_controls(client)
             check_regions(client)
             if args.mines:
                 check_game(client, args.mines)
+            check_attach(client, server, environment, args.timeout)
             assert call_tool(client, "stream_list")["structuredContent"]["sessions"] == []
             arguments = {"image_path": str(fixture), "cols": 100, "rows": 30, "image": True}
             looked = client.request("tools/call", {"name": "inspect_screen", "arguments": arguments})
@@ -645,7 +761,7 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, act_at/steer/guard, regional baselines/deltas/input/overlays, ANSI snapshots, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, external attach/detach/disconnect, act_at/steer/guard, regional baselines/deltas/input/overlays, ANSI snapshots/files, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
     print(f"PASS real TuiGames Mines: {args.mines}" if args.mines else "SKIP real TuiGames Mines: executable absent (supply --mines)")
 
