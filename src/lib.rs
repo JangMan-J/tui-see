@@ -21,3 +21,5 @@ pub mod stream;
 mod tui_test;
 mod vision_stream;
 mod stream_sessions;
+
+pub mod region;

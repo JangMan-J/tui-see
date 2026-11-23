@@ -55,6 +55,20 @@ For example, use `inspect_screen` with the session ID to locate a highlighted ro
 
 A successful input receipt means Tuisee dispatched the action once. The next visual change may also include animation or other background activity. If the input call times out waiting for a visible change, continue with `stream_read` to observe later output.
 
+### Inspect or follow a region
+
+Pass `region` to `inspect_screen`, `stream_start`, `stream_read`, or `stream_input`. A zone letter such as `"A"` uses the default 3×4 grid. Supply `"zones": "4x6"` to use a different grid. A rectangle such as `[3, 0, 12, 16]` selects inclusive, zero-based **top, left, bottom, right** cell coordinates. Inputs and results use absolute screen coordinates.
+
+For example, after finding a board with `inspect_screen`, use its `cells` rectangle for subsequent observations:
+
+```json
+{"session_id":"<id>","region":[3,0,12,16]}
+```
+
+With `inspect_screen`, this returns intersecting numbered objects and clips their bounds and text to the selection. `"image": true` adds a cropped overlay with matching IDs and absolute rulers. With `stream_read`, the same request establishes a regional keyframe. On subsequent calls repeat the region and pass its last `seq` as `after_seq`. The reader skips changes it can place outside the selection. If a busy frame exceeds the motion detail limit, the update reports `"details_complete": false`. When switching regions or zone grids, omit `after_seq` to establish a fresh baseline.
+
+On `stream_input`, `region` selects what to observe after dispatch. A click still uses absolute coordinates. In a regional keyframe, initialize only the cells inside the returned `region` from `fill`; `rows` and `cols` describe the entire terminal.
+
 ### Mechanical movement
 
 Use the `session_id` returned by `stream_start` for each operation. Choose `act_at` for a cursor that moves one step per key. For example, an agent can request arrival at row 4, column 8, with an optional Enter at the destination. The control loop checks intermediate cells and reports the reason if movement stalls, diverges, or becomes ambiguous.

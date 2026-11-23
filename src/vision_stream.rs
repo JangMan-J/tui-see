@@ -173,7 +173,9 @@ impl Tracker {
 
     /// Exact cells and tracked marker identities from the most recent source event.
     pub fn latest_observation(&self) -> Option<(&Screen, &Value)> {
-        self.window.as_ref().map(|window| (&window.last_screen, &window.last_obs))
+        self.window
+            .as_ref()
+            .map(|window| (&window.last_screen, &window.last_obs))
     }
 
     /// Earliest delivery time for pending state, in the delivery clock.
@@ -331,6 +333,276 @@ fn encode(screen: &Screen, previous: Option<&Screen>) -> Value {
     out
 }
 
+/// Encode only the requested cells from two delivered screens. `cols`/`rows`
+/// describe the original viewport; `region` scopes keyframe fill. Runs and cursor
+/// use absolute coordinates. A continuation cell at a clipped edge stays exact.
+pub(crate) fn encode_region(
+    screen: &Screen,
+    previous: Option<(&Screen, u64)>,
+    source_event: &Value,
+    rect: crate::region::Rect,
+) -> Result<Option<Value>, String> {
+    crate::region::validate(rect, screen.rows, screen.cols)?;
+    let clip = |screen: &Screen| {
+        let cells = (rect[0]..=rect[2])
+            .flat_map(|row| {
+                screen.cells[row * screen.cols + rect[1]..=row * screen.cols + rect[3]]
+                    .iter()
+                    .cloned()
+            })
+            .collect();
+        Screen {
+            rows: rect[2] - rect[0] + 1,
+            cols: rect[3] - rect[1] + 1,
+            cells,
+            cursor: screen
+                .cursor
+                .filter(|&(row, col)| crate::region::contains(rect, row, col))
+                .map(|(row, col)| (row - rect[0], col - rect[1])),
+        }
+    };
+    let current = clip(screen);
+    let previous = previous.filter(|(old, _)| old.cols == screen.cols && old.rows == screen.rows);
+    let old = previous.map(|(old, _)| clip(old));
+    if old
+        .as_ref()
+        .is_some_and(|old| old.cells == current.cells && old.cursor == current.cursor)
+        && !event_affects_region(source_event, rect)
+    {
+        return Ok(None);
+    }
+    let mut keyframe = encode(&current, None);
+    keyframe["type"] = json!("keyframe");
+    keyframe["reason"] = json!("region_baseline");
+    let mut out = match old.as_ref().zip(previous) {
+        None => keyframe,
+        Some((old, (_, seq))) => {
+            let mut delta = encode(&current, Some(old));
+            delta["type"] = json!("delta");
+            delta["base_seq"] = json!(seq);
+            if serde_json::to_vec(&keyframe).unwrap().len()
+                < serde_json::to_vec(&delta).unwrap().len()
+            {
+                keyframe["reason"] = json!("region_compact");
+                keyframe
+            } else {
+                delta
+            }
+        }
+    };
+    out["cols"] = json!(screen.cols);
+    out["rows"] = json!(screen.rows);
+    out["region"] = json!(rect);
+    out["cursor"] = json!(
+        screen
+            .cursor
+            .filter(|&(row, col)| crate::region::contains(rect, row, col))
+    );
+    for run in out["runs"].as_array_mut().unwrap() {
+        run["row"] = json!(run["row"].as_u64().unwrap() + rect[0] as u64);
+        run["col"] = json!(run["col"].as_u64().unwrap() + rect[1] as u64);
+    }
+    for key in ["seq", "t_ms", "observed_at_ms"] {
+        if let Some(value) = source_event.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    if let Some(summary) = source_event.get("motion") {
+        out["motion"] = regional_motion(summary, rect);
+    }
+    if incomplete_motion(source_event) {
+        out["motion"]["details_complete"] = json!(false);
+    }
+    let before: Vec<_> = source_event["motion_before_resize"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(8)
+        .map(|summary| regional_motion(summary, rect))
+        .filter(has_motion)
+        .collect();
+    if !before.is_empty() {
+        out["motion_before_resize"] = json!(before);
+    }
+    Ok(Some(out))
+}
+
+fn point(value: &Value) -> Option<(usize, usize)> {
+    Some((
+        usize::try_from(value.get(0)?.as_u64()?).ok()?,
+        usize::try_from(value.get(1)?.as_u64()?).ok()?,
+    ))
+}
+
+fn endpoints(value: &Value) -> Option<((usize, usize), (usize, usize))> {
+    if let Some(point) = point(&value["cell"]) {
+        return Some((point, point));
+    }
+    if let (Some(from), Some(to)) = (point(&value["from_pos"]), point(&value["at_pos"])) {
+        return Some((from, to));
+    }
+    let to = point(&value["pos"])?;
+    Some((point(&value["baseline_pos"]).unwrap_or(to), to))
+}
+
+fn crosses(value: &Value, rect: crate::region::Rect) -> bool {
+    let Some((from, to)) = endpoints(value) else {
+        return false;
+    };
+    // Clip the segment against the inclusive rectangle (Liang-Barsky).
+    let mut enter = 0.0_f64;
+    let mut leave = 1.0_f64;
+    for (start, end, low, high) in [
+        (from.0, to.0, rect[0], rect[2]),
+        (from.1, to.1, rect[1], rect[3]),
+    ] {
+        let start = start as f64;
+        let step = end as f64 - start;
+        if step == 0.0 {
+            if start < low as f64 || start > high as f64 {
+                return false;
+            }
+        } else {
+            let a = (low as f64 - start) / step;
+            let b = (high as f64 - start) / step;
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+            if enter > leave {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn regional_motion(summary: &Value, rect: crate::region::Rect) -> Value {
+    let mut changes: Vec<_> = summary["velocity_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| crosses(entry, rect))
+        .cloned()
+        .collect();
+    let relevant_ids: Vec<_> = changes
+        .iter()
+        .filter_map(|entry| entry["marker_id"].as_str())
+        .collect();
+    let mut velocities: Vec<_> = summary["velocity"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            crosses(entry, rect)
+                || entry["marker_id"]
+                    .as_str()
+                    .is_some_and(|id| relevant_ids.contains(&id))
+        })
+        .cloned()
+        .collect();
+    let mut occluded: Vec<_> = summary["occluded"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            point(&entry["cell"]).is_some_and(|(row, col)| crate::region::contains(rect, row, col))
+        })
+        .cloned()
+        .collect();
+    let reversals = changes
+        .iter()
+        .filter(|entry| entry["reversal"] == true)
+        .count();
+    let peak = velocities
+        .iter()
+        .filter_map(|entry| entry["peak_displacement"].as_array())
+        .filter(|pair| pair.len() == 2)
+        .max_by_key(|pair| {
+            pair.iter()
+                .map(|n| n.as_i64().unwrap_or(0).unsigned_abs())
+                .sum::<u64>()
+        })
+        .cloned()
+        .unwrap_or_else(|| vec![json!(0), json!(0)]);
+    let complete = ["velocity", "velocity_changes", "occluded"]
+        .iter()
+        .all(|key| summary[format!("{key}_omitted")].as_u64().unwrap_or(0) == 0);
+    let mut out = json!({"frames_folded":summary["frames_folded"],"window_dt_ms":summary["window_dt_ms"],
+        "direction_reversals":reversals,"bounced":reversals>0,"peak_displacement":peak,"details_complete":complete});
+    for (key, entries) in [
+        ("velocity", &mut velocities),
+        ("velocity_changes", &mut changes),
+        ("occluded", &mut occluded),
+    ] {
+        let count = entries.len();
+        if count > MOTION_DETAIL_LIMIT {
+            entries.drain(..count - MOTION_DETAIL_LIMIT);
+            out[format!("{key}_omitted")] = json!(count - MOTION_DETAIL_LIMIT);
+            out["details_complete"] = json!(false);
+        }
+        out[key] = json!(entries);
+    }
+    out
+}
+
+fn has_motion(summary: &Value) -> bool {
+    ["velocity", "velocity_changes", "occluded"]
+        .iter()
+        .any(|key| {
+            summary[*key]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+        })
+}
+
+/// Motion-only relevance, including intermediate movement that returned to its baseline.
+pub(crate) fn event_affects_region(event: &Value, rect: crate::region::Rect) -> bool {
+    incomplete_motion(event)
+        || has_motion(&regional_motion(&event["motion"], rect))
+        || event["motion_before_resize"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(8)
+            .any(|summary| has_motion(&regional_motion(summary, rect)))
+}
+
+/// Conservative motion rectangles for bounded per-cell change sequence stamps.
+/// Callers clip them to their viewport. Final event filtering checks segment intersection.
+pub(crate) fn motion_regions(event: &Value) -> Vec<crate::region::Rect> {
+    let mut regions: Vec<_> = std::iter::once(&event["motion"])
+        .chain(
+            event["motion_before_resize"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(8),
+        )
+        .flat_map(|summary| {
+            ["velocity", "velocity_changes", "occluded"]
+                .into_iter()
+                .flat_map(move |key| summary[key].as_array().into_iter().flatten())
+        })
+        .filter_map(endpoints)
+        .map(|(a, b)| [a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1)])
+        .collect();
+    if incomplete_motion(event) {
+        regions.push([0, 0, usize::MAX, usize::MAX]);
+    }
+    regions
+}
+
+fn incomplete_motion(event: &Value) -> bool {
+    let before = event["motion_before_resize"].as_array();
+    event["motion_before_resize_windows"].as_u64().unwrap_or(0) > before.map_or(0, Vec::len) as u64
+        || std::iter::once(&event["motion"])
+            .chain(before.into_iter().flatten().take(8))
+            .any(|summary| {
+                ["velocity", "velocity_changes", "occluded"]
+                    .iter()
+                    .any(|key| summary[format!("{key}_omitted")].as_u64().unwrap_or(0) > 0)
+            })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +683,137 @@ mod tests {
         assert!(tracker.push(s, 100_000).is_none());
         assert!(tracker.flush(1_000_000).is_none());
         assert_eq!(tracker.deadline_ms(), None);
+    }
+
+    fn decoded_region(event: &Value, previous: Option<Screen>) -> Screen {
+        let rect: crate::region::Rect = serde_json::from_value(event["region"].clone()).unwrap();
+        let mut local = event.clone();
+        local["rows"] = json!(rect[2] - rect[0] + 1);
+        local["cols"] = json!(rect[3] - rect[1] + 1);
+        local["cursor"] =
+            json!(point(&event["cursor"]).map(|(row, col)| (row - rect[0], col - rect[1])));
+        for run in local["runs"].as_array_mut().unwrap() {
+            let row = run["row"].as_u64().unwrap() as usize;
+            let col = run["col"].as_u64().unwrap() as usize;
+            assert!(crate::region::contains(rect, row, col));
+            run["row"] = json!(row - rect[0]);
+            run["col"] = json!(col - rect[1]);
+        }
+        decode(&local, previous)
+    }
+
+    fn expected_region(screen: &Screen, rect: crate::region::Rect) -> Vec<Cell> {
+        (rect[0]..=rect[2])
+            .flat_map(|row| (rect[1]..=rect[3]).map(move |col| screen.at(row, col).clone()))
+            .collect()
+    }
+
+    #[test]
+    fn region_roundtrips_absolute_coordinates_styles_and_clipped_wide_cells() {
+        let mut first = screen(
+            "OUTSIDE_SECRET\n  \x1b[1;2;4;38;2;12;34;56;48;2;90;80;70m界e\u{301} x\n  abcdefgh",
+            20,
+            4,
+        );
+        first.cursor = Some((1, 4));
+        let rect = [1, 3, 2, 7]; // Left edge cuts through the wide character.
+        let initial = encode_region(&first, None, &json!({"seq":7,"t_ms":10}), rect)
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial["cols"], 20);
+        assert_eq!(initial["rows"], 4);
+        assert_eq!(initial["cursor"], json!([1, 4]));
+        assert!(!initial.to_string().contains("OUTSIDE_SECRET"));
+        let decoded = decoded_region(&initial, None);
+        assert_eq!(decoded.cells, expected_region(&first, rect));
+        assert_eq!(decoded.at(0, 0).width, 0);
+        let mut second = first.clone();
+        second.cells[2 * 20 + 5].ch = "Y".into();
+        second.cells[2 * 20 + 5].fg = Rgb(1, 2, 3);
+        second.cells[0].ch = "SENSITIVE".into();
+        second.cursor = Some((0, 0));
+        let update = encode_region(
+            &second,
+            Some((&first, 7)),
+            &json!({"seq":8,"t_ms":210}),
+            rect,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(update["cursor"], Value::Null);
+        assert!(!update.to_string().contains("SENSITIVE"));
+        assert_eq!(
+            decoded_region(&update, Some(decoded)).cells,
+            expected_region(&second, rect)
+        );
+    }
+
+    #[test]
+    fn region_ignores_outside_changes_and_uses_explicit_baseline_sequence() {
+        let first = screen("\n abcdefghijklm\n nopqrstuvwxyz", 30, 5);
+        let rect = [1, 1, 2, 13];
+        let mut second = first.clone();
+        second.cells[0].ch = "outside".into();
+        second.cursor = Some((0, 0));
+        assert!(
+            encode_region(&second, Some((&first, 10)), &json!({"seq":11}), rect)
+                .unwrap()
+                .is_none()
+        );
+        second.cells[30 + 5].ch = "Z".into();
+        let event = encode_region(&second, Some((&first, 10)), &json!({"seq":11}), rect)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["type"], "delta");
+        assert_eq!(event["base_seq"], 10);
+        let resized = screen("abc", 10, 2);
+        assert_eq!(
+            encode_region(
+                &resized,
+                Some((&first, 10)),
+                &json!({"seq":11}),
+                [0, 0, 1, 3]
+            )
+            .unwrap()
+            .unwrap()["type"],
+            "keyframe"
+        );
+    }
+
+    #[test]
+    fn regional_motion_keeps_crossings_and_hides_unrelated_markers() {
+        let source = json!({"seq":2,"motion":{
+            "frames_folded":2,"window_dt_ms":200,"direction_reversals":99,
+            "velocity":[{"marker_id":"inside","glyph":"X","baseline_pos":[2,1],"pos":[2,1],"peak_displacement":[0,3]},
+                        {"marker_id":"outside","glyph":"SECRET","baseline_pos":[0,0],"pos":[0,1],"peak_displacement":[0,1]}],
+            "velocity_changes":[{"marker_id":"inside","from_pos":[2,1],"at_pos":[2,4],"reversal":true},
+                                 {"marker_id":"outside","from_pos":[0,0],"at_pos":[0,1],"reversal":true}],
+            "occluded":[{"cell":[0,0],"prev_glyph":"SECRET"}]
+        }});
+        let rect = [2, 2, 2, 3];
+        let screen = screen("", 20, 4);
+        let event = encode_region(&screen, Some((&screen, 1)), &source, rect)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["motion"]["direction_reversals"], 1);
+        assert_eq!(event["motion"]["velocity"].as_array().unwrap().len(), 1);
+        assert_eq!(event["motion"]["occluded"], json!([]));
+        assert!(!event.to_string().contains("SECRET"));
+        assert!(event_affects_region(&source, rect));
+        assert!(!event_affects_region(&source, [3, 2, 3, 3]));
+        assert!(motion_regions(&source).contains(&[2, 1, 2, 4]));
+    }
+
+    #[test]
+    fn truncated_motion_stays_explicit_and_conservative() {
+        let source = json!({"motion":{"velocity_omitted":1,"velocity":[],"velocity_changes":[],"occluded":[]}});
+        let screen = screen("", 10, 3);
+        let event = encode_region(&screen, Some((&screen, 0)), &source, [1, 1, 1, 2])
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["motion"]["details_complete"], false);
+        assert!(event_affects_region(&source, [1, 1, 1, 2]));
+        assert!(motion_regions(&source).contains(&[0, 0, usize::MAX, usize::MAX]));
     }
 
     #[test]

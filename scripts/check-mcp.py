@@ -108,6 +108,30 @@ def screen_text(screen):
                               if width != 0) for row in range(screen["rows"]))
 
 
+def apply_region(update, previous=None):
+    """Decode only the advertised inclusive region; reject outside cell data."""
+    top, left, bottom, right = update["region"]
+    if update["type"] == "keyframe":
+        glyph, width, style = update["fill"]
+        cells = {(row, col): (glyph, width, update["styles"][style])
+                 for row in range(top, bottom + 1) for col in range(left, right + 1)}
+    else:
+        assert previous and update["base_seq"] == previous["seq"], update
+        assert update["region"] == previous["region"], update
+        cells = previous["cells"].copy()
+    for run in update["runs"]:
+        glyphs = list(run["text"]) if "text" in run else run.get("glyphs")
+        if glyphs is None:
+            glyphs = [run["repeat"]] * run["len"]
+        for offset, glyph in enumerate(glyphs):
+            coordinate = (run["row"], run["col"] + offset)
+            assert coordinate in cells, ("cell outside requested region", coordinate, update)
+            cells[coordinate] = (glyph, run.get("width", 1), update["styles"][run["style"]])
+    if update["cursor"] is not None:
+        assert tuple(update["cursor"]) in cells, update
+    return {"seq": update["seq"], "region": update["region"], "cells": cells}
+
+
 def png_size(result):
     images = [item for item in result["content"] if item["type"] == "image"]
     assert len(images) == 1 and images[0]["mimeType"] == "image/png", "missing PNG overlay"
@@ -270,6 +294,15 @@ def check_game(client, executable):
         assert inspected["structuredContent"]["objects"], inspected
         assert inspected["structuredContent"]["seq"] == before["seq"], inspected
         png_size(inspected)
+        board_slice = [4, 1, 4, 3]
+        regional = call("stream_read", session_id=session_id, region=board_slice, timeout_ms=0)
+        exact = apply_region(regional["update"])
+        assert exact["cells"] == {(4, col): before["cells"][4 * 100 + col] for col in range(1, 4)}, exact
+        board_image = call_tool(client, "inspect_screen", session_id=session_id, region=board_slice, image=True)
+        assert board_image["structuredContent"]["region"] == board_slice, board_image["structuredContent"]
+        assert all(obj["cells"][0] == obj["cells"][2] == 4 for obj in board_image["structuredContent"]["objects"]), board_image["structuredContent"]
+        crop_size, full_size = png_size(board_image), png_size(inspected)
+        assert crop_size[0] < full_size[0] and crop_size[1] < full_size[1], (crop_size, full_size)
         right = call("stream_input", session_id=session_id, after_seq=before["seq"], key="Right", timeout_ms=2000)
         assert right["update"], right
         moved = apply_update(right["update"], before)
@@ -394,6 +427,110 @@ def check_controls(client):
         assert call("stream_stop", session_id=bounded)["stopped"]
 
 
+def check_regions(client):
+    def call(name, **arguments):
+        return call_tool(client, name, **arguments)["structuredContent"]
+
+    rectangle = [1, 1, 5, 13]
+    first = call("stream_start", argv=[sys.executable, str(ROOT / "tests/fixtures/owned_session.py"), "--regional"],
+                 cols=40, rows=12, region=rectangle)
+    session = first["session_id"]
+    try:
+        assert first["update"]["region"] == rectangle, first
+        apply_region(first["update"])
+        assert call("wait", session_id=session, contains="READY", timeout_ms=2000)["matched"]
+        # Wait for the delivered frame too: wait observes source frames, which
+        # can precede the stream's coalesced delivery.
+        state = apply_region(first["update"])
+        for _ in range(5):
+            if state["cells"][(3, 3)][0] == "X":
+                break
+            read = call("stream_read", session_id=session, region=rectangle,
+                        after_seq=state["seq"], timeout_ms=2000)
+            assert read["update"], read
+            state = apply_region(read["update"], state)
+        assert state["cells"][(3, 3)][0] == "X", state
+        assert len(state["cells"]) == 65, state
+
+        full = call_tool(client, "inspect_screen", session_id=session, image=True)
+        selected = call_tool(client, "inspect_screen", session_id=session, region=rectangle)
+        data = selected["structuredContent"]
+        assert data["region"] == rectangle and data["seq"] == state["seq"], data
+        assert not any(item["type"] == "image" for item in selected["content"]), "region PNG must be optional"
+        original = {obj["id"]: obj for obj in full["structuredContent"]["objects"]}
+        assert data["objects"], data
+        for obj in data["objects"]:
+            before = original[obj["id"]]
+            r0, c0, r1, c1 = before["cells"]
+            clipped = [max(1, r0), max(1, c0), min(5, r1), min(13, c1)]
+            assert obj["cells"] == clipped, (before, obj)
+            if clipped != before["cells"]:
+                assert obj["clipped"] is True, obj
+        marker = next(obj for obj in data["objects"] if obj["kind"] == "chip")
+        assert marker["cells"] == [3, 3, 3, 3] and marker["text"] == "X", marker
+        assert "READY" not in json.dumps(data), data
+        cropped = call_tool(client, "inspect_screen", session_id=session, region=rectangle, image=True)
+        full_size, crop_size = png_size(full), png_size(cropped)
+        assert crop_size[0] < full_size[0] and crop_size[1] < full_size[1], (crop_size, full_size)
+        zone = call("inspect_screen", session_id=session, region="A", zones="3x4")
+        assert zone["region"] == [0, 0, 3, 9], zone
+        assert any(obj["id"] == marker["id"] and obj["cells"] == [3, 3, 3, 3] for obj in zone["objects"]), zone
+        single = call("stream_read", session_id=session, region=[3, 3, 3, 3], timeout_ms=0)
+        assert apply_region(single["update"])["cells"][(3, 3)][0] == "X", single
+        zoned = call("stream_read", session_id=session, region="B", zones="2x2", timeout_ms=0)
+        assert zoned["update"]["region"] == [0, 20, 5, 39], zoned
+        assert all(cell[0] in ("", " ") for cell in apply_region(zoned["update"])["cells"].values()), zoned
+
+        moved = call("stream_input", session_id=session, key="Right", region=rectangle,
+                     after_seq=state["seq"], timeout_ms=2000)
+        assert moved["dispatched"] and moved["update"]["region"] == rectangle, moved
+        assert moved["update"]["type"] == "delta", moved
+        state = apply_region(moved["update"], state)
+        assert state["cells"][(3, 3)][0] == " " and state["cells"][(3, 4)][0] == "X", state
+        # Enter changes commits on row 7 only. A region consumer receives no
+        # outside cells and does not wake for that unrelated visual update.
+        quiet = call("stream_input", session_id=session, key="Enter", region=rectangle,
+                     after_seq=state["seq"], timeout_ms=300)
+        assert quiet["dispatched"] and quiet["timed_out"] and quiet["update"] is None, quiet
+        assert call("wait", session_id=session, contains="commits:1", timeout_ms=2000)["matched"]
+        unchanged = call("stream_read", session_id=session, region=rectangle,
+                         after_seq=state["seq"], timeout_ms=60)
+        assert unchanged["timed_out"] and unchanged["update"] is None, unchanged
+        # The receipt may advance the global cursor after proving that none of
+        # this region's cells changed. The next regional delta uses that cursor.
+        state["seq"] = unchanged["seq"]
+        call("stream_input", session_id=session, key="Right", timeout_ms=2000)
+        next_read = call("stream_read", session_id=session, region=rectangle,
+                         after_seq=state["seq"], timeout_ms=2000)
+        assert next_read["update"]["type"] == "delta", next_read
+        state = apply_region(next_read["update"], state)
+        assert state["cells"][(3, 4)][0] == " " and state["cells"][(3, 5)][0] == "X", state
+
+        # Stale consumers get a clipped standalone keyframe, including when an
+        # input produced no in-region visual change.
+        stale = call("stream_read", session_id=session, region=rectangle, after_seq=0, timeout_ms=0)
+        assert stale["resync"] and stale["update"]["type"] == "keyframe", stale
+        assert apply_region(stale["update"])["cells"] == state["cells"], stale
+        stale_input = call("stream_input", session_id=session, text="~", region=rectangle,
+                           after_seq=0, timeout_ms=60)
+        assert stale_input["dispatched"] and stale_input["resync"] and stale_input["timed_out"], stale_input
+        assert apply_region(stale_input["update"])["cells"] == state["cells"], stale_input
+        for name in ("inspect_screen", "stream_read", "stream_input"):
+            for invalid in ([5, 1, 1, 13], [0, 0, 12, 1], "Z"):
+                args = {"session_id": session, "region": invalid}
+                if name == "stream_input":
+                    args["key"] = "Enter"
+                rejected = client.request("tools/call", {"name": name, "arguments": args})
+                assert rejected.get("isError"), (args, rejected)
+        future = client.request("tools/call", {"name": "stream_input", "arguments": {
+            "session_id": session, "region": rectangle, "after_seq": stale["seq"] + 100,
+            "key": "Enter"}})
+        assert future.get("isError"), future
+        assert not call("wait", session_id=session, contains="commits:2", timeout_ms=60)["matched"]
+    finally:
+        assert call("stream_stop", session_id=session)["stopped"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", default=str(ROOT / "target/release/tuisee"))
@@ -440,6 +577,7 @@ def main():
             assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
             check_stream(client)
             check_controls(client)
+            check_regions(client)
             if args.mines:
                 check_game(client, args.mines)
             assert call_tool(client, "stream_list")["structuredContent"]["sessions"] == []
@@ -447,6 +585,16 @@ def main():
             looked = client.request("tools/call", {"name": "inspect_screen", "arguments": arguments})
             objects, size = check_vision(looked)
             assert objects == 45, f"fixture geometry changed: expected 45 objects, got {objects}"
+            screenshot_region = [5, 7, 15, 40]
+            partial = call_tool(client, "inspect_screen", **arguments, region=screenshot_region)
+            assert partial["structuredContent"]["region"] == screenshot_region, partial["structuredContent"]
+            original_objects = {obj["id"]: obj for obj in looked["structuredContent"]["objects"]}
+            for obj in partial["structuredContent"]["objects"]:
+                original = original_objects[obj["id"]]["cells"]
+                assert obj["cells"] == [max(5, original[0]), max(7, original[1]),
+                                        min(15, original[2]), min(40, original[3])], obj
+            partial_size = png_size(partial)
+            assert partial_size[0] < size[0] and partial_size[1] < size[1], (partial_size, size)
             screenshot_alias = client.request("tools/call", {"name": "inspect_screenshot", "arguments": arguments})
             assert check_vision(screenshot_alias) == (objects, size)
             alias = client.request("tools/call", {"name": "look", "arguments": arguments})
@@ -473,7 +621,7 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, act_at/steer/guard, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, act_at/steer/guard, regional baselines/deltas/input/overlays, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
     print(f"PASS real TuiGames Mines: {args.mines}" if args.mines else "SKIP real TuiGames Mines: executable absent (supply --mines)")
 

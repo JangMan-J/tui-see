@@ -14,6 +14,7 @@ direction = (0, 1)
 commits = 0
 turns = 0
 automatic = "--automatic" in sys.argv
+regional = "--regional" in sys.argv
 next_tick = time.monotonic() + 0.2
 pending = b""
 
@@ -21,7 +22,8 @@ pending = b""
 def draw():
     lines = ["┌─────────────┐"]
     for r in range(1, 6):
-        interior = "".join("\x1b[43mX\x1b[0m" if (r, c) == (row, col) else " "
+        interior = "".join("\x1b[43mX\x1b[0m" if (r, c) == (row, col)
+                           else chr(64 + c) if regional and r in (1, 5) else " "
                            for c in range(1, 14))
         lines.append("│" + interior + "│")
     lines += ["└─────────────┘", f"READY commits:{commits} turns:{turns}"]

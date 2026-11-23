@@ -75,6 +75,8 @@ pub struct Obj {
     pub id: usize,
     pub kind: Kind,
     pub cells: Rect,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clipped: bool,
     /// Zone letter of the centre cell.
     pub zone: char,
     /// (row, col) of the centre cell.
@@ -97,7 +99,7 @@ pub struct Obj {
 
 impl Obj {
     fn new(kind: Kind, cells: Rect) -> Obj {
-        Obj { id: 0, kind, cells, zone: 'A', center: (0, 0), parent: None, rel: None, label_cells: None, color: None, text: None }
+        Obj { id: 0, kind, cells, clipped: false, zone: 'A', center: (0, 0), parent: None, rel: None, label_cells: None, color: None, text: None }
     }
 }
 
@@ -334,6 +336,12 @@ impl Zones {
     }
 }
 
+pub(crate) fn relative_center((row, col): (usize, usize), parent: Rect) -> (f32, f32) {
+    let [top, left, bottom, right] = parent;
+    let fraction = |v: usize, a: usize, b: usize| (((v - a) as f32 / (b - a).max(1) as f32) * 100.0).round() / 100.0;
+    (fraction(row, top, bottom), fraction(col, left, right))
+}
+
 /// Fold single labels into their fill, number in reading order, assign zones, containment and relative position.
 pub fn annotate(mut objs: Vec<Obj>, zones: &Zones) -> Vec<Obj> {
     let parent_of = |objs: &[Obj], o: usize| -> Option<usize> {
@@ -371,11 +379,8 @@ pub fn annotate(mut objs: Vec<Obj>, zones: &Zones) -> Vec<Obj> {
     }
     for i in 0..objs.len() {
         if let Some(p) = parent_of(&objs, i) {
-            let [pr0, pc0, pr1, pc1] = objs[p].cells;
-            let (cr, cc) = objs[i].center;
-            let rel = |v: usize, a: usize, b: usize| (((v - a) as f32 / (b - a).max(1) as f32) * 100.0).round() / 100.0;
             objs[i].parent = Some(objs[p].id);
-            objs[i].rel = Some((rel(cr, pr0, pr1), rel(cc, pc0, pc1)));
+            objs[i].rel = Some(relative_center(objs[i].center, objs[p].cells));
         }
     }
     objs

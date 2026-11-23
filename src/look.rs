@@ -11,7 +11,8 @@ use crate::features::Features;
 use crate::grid;
 use crate::render::{self, Fonts};
 use crate::screen::Screen;
-use crate::shapes::{self, Obj, Zones};
+use crate::shapes::{self, Kind, Obj, Rect, Zones};
+use crate::region::Region;
 
 pub enum Source {
     /// `viewport`: `x,y,w,h` in pixels; detected when absent.
@@ -81,8 +82,13 @@ fn prune(dir: &Path, keep: usize) {
 }
 
 pub fn look(opts: &Options) -> Result<Look, String> {
+    look_region(opts, None)
+}
+
+pub fn look_region(opts: &Options, region: Option<&Region>) -> Result<Look, String> {
     let Source::Image { path, cols, rows, viewport: given } = &opts.source;
     let (cols, rows) = (*cols, *rows);
+    let region = region.map(|r| r.resolve(rows, cols, opts.zones)).transpose()?;
     let img = image::open(path).map_err(|e| format!("cannot read image {}: {e}", path.display()))?.to_rgb8();
     let viewport = match given {
         Some(s) => grid::parse(s, cols, rows)?,
@@ -91,41 +97,84 @@ pub fn look(opts: &Options) -> Result<Look, String> {
     let img = grid::crop(&img, &viewport, cols, rows)?;
     let (features, img) = Features::from_image(&img, cols, rows)?;
     let zones = Zones::new(opts.zones.0, opts.zones.1, rows, cols);
-    let objs = shapes::annotate(shapes::assemble(&features), &zones);
+    let objs = select_objects(shapes::annotate(shapes::assemble(&features), &zones), region, &zones, None);
     let mut hash = DefaultHasher::new();
     img.as_raw().hash(&mut hash);
     let source = format!("image {} · {} · shapes only, no text (a screenshot carries no characters)", path.display(), viewport.describe(cols, rows));
-    finish(&source, cols, rows, None, Some(viewport), zones, objs, opts.max_objects, hash.finish(), opts.overlay.then_some(img))
+    finish(&source, cols, rows, None, Some(viewport), zones, objs, opts.max_objects, hash.finish(), opts.overlay.then_some(img), region)
 }
 
 pub fn inspect_screen(screen: &Screen, source: &str, zones: (usize, usize), max_objects: usize, overlay: bool) -> Result<Look, String> {
+    inspect_screen_region(screen, source, zones, max_objects, overlay, None)
+}
+
+pub fn inspect_screen_region(screen: &Screen, source: &str, zones: (usize, usize), max_objects: usize, overlay: bool, region: Option<&Region>) -> Result<Look, String> {
+    let region = region.map(|r| r.resolve(screen.rows, screen.cols, zones)).transpose()?;
     let zones = Zones::new(zones.0, zones.1, screen.rows, screen.cols);
-    let objs = screen_objects(screen, &zones);
+    let objs = select_objects(screen_objects(screen, &zones), region, &zones, Some(screen));
     let mut hash = DefaultHasher::new();
     (screen.cols, screen.rows, screen.cursor, &screen.cells).hash(&mut hash);
     let img = if overlay { Some(render::render_screen(screen, fonts()?)) } else { None };
-    finish(source, screen.cols, screen.rows, screen.cursor, None, zones, objs, max_objects, hash.finish(), img)
+    finish(source, screen.cols, screen.rows, screen.cursor, None, zones, objs, max_objects, hash.finish(), img, region)
+}
+
+fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    (r[0] <= r[2] && r[1] <= r[3]).then_some(r)
+}
+
+fn select_objects(mut objs: Vec<Obj>, region: Option<Rect>, zones: &Zones, screen: Option<&Screen>) -> Vec<Obj> {
+    let Some(region) = region else { return objs };
+    objs.retain_mut(|o| {
+        let Some(cells) = intersection(o.cells, region) else { return false };
+        if cells == o.cells { return true; }
+        let old = o.cells;
+        let label = o.label_cells;
+        let has_text = o.text.is_some() && (o.kind != Kind::Box || old[0] == cells[0]);
+        o.cells = cells;
+        o.clipped = true;
+        o.center = ((cells[0]+cells[2])/2, (cells[1]+cells[3])/2);
+        o.zone = zones.at(o.center.0, o.center.1);
+        o.rel = None;
+        o.label_cells = label.and_then(|rect| intersection(rect, region));
+        o.text = None;
+        if has_text && (label.is_none() || o.label_cells.is_some()) {
+            if let Some(screen) = screen { shapes::attach_text(std::slice::from_mut(o), screen); }
+        }
+        true
+    });
+    // Relative positions published alongside a clipped parent use its visible bounds.
+    let parents: std::collections::HashMap<_, _> = objs.iter().filter(|o| o.clipped).map(|o| (o.id, o.cells)).collect();
+    for o in &mut objs {
+        if let Some(rect) = o.parent.and_then(|id| parents.get(&id)) {
+            o.rel = Some(shapes::relative_center(o.center, *rect));
+        }
+    }
+    objs
 }
 
 #[allow(clippy::too_many_arguments)]
 fn finish(source: &str, cols: usize, rows: usize, cursor: Option<(usize, usize)>, viewport: Option<grid::Viewport>,
-          zones: Zones, objs: Vec<Obj>, max_objects: usize, hash: u64, image: Option<image::RgbImage>) -> Result<Look, String> {
+          zones: Zones, objs: Vec<Obj>, max_objects: usize, hash: u64, image: Option<image::RgbImage>, region: Option<Rect>) -> Result<Look, String> {
+    let cursor = cursor.filter(|&(row, col)| region.is_none_or(|rect| crate::region::contains(rect, row, col)));
     let reported = &objs[..objs.len().min(max_objects)];
     let snapshot = format!("{:08x}", hash as u32);
     let mut png = Vec::new();
     let mut path = None;
     if let Some(img) = image {
-        let overlay = render::overlay(&img, cols, rows, reported, &zones, fonts()?);
+        let overlay = render::overlay_region(&img, cols, rows, reported, &zones, fonts()?, region.unwrap_or([0,0,rows-1,cols-1]));
         overlay.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| format!("cannot encode overlay: {e}"))?;
         let dir = out_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let p = dir.join(format!("{snapshot}-{}x{}-{}.png", zones.rows, zones.cols, reported.len()));
+        let area = region.map(|[t,l,b,r]| format!("-{t}-{l}-{b}-{r}")).unwrap_or_default();
+        let p = dir.join(format!("{snapshot}{area}-{}x{}-{}.png", zones.rows, zones.cols, reported.len()));
         std::fs::write(&p, &png).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
         prune(&dir, 32);
         path = Some(p);
     }
 
-    let text = format_text(source, cols, rows, cursor, &snapshot, &zones, &objs, max_objects, path.as_deref());
+    let source_line = region.map(|[t,l,b,r]| format!("{source} · region r{t}-{b} c{l}-{r}"));
+    let text = format_text(source_line.as_deref().unwrap_or(source), cols, rows, cursor, &snapshot, &zones, &objs, max_objects, path.as_deref());
     let mut json = json!({
         "version": 1,
         "source": source,
@@ -138,6 +187,7 @@ fn finish(source: &str, cols: usize, rows: usize, cursor: Option<(usize, usize)>
         "total_objects": objs.len(),
         "objects": reported,
     });
+    if let Some(region) = region { json["region"] = json!(region); }
     if let Some(p) = &path {
         json["overlay"] = json!(p);
     }
@@ -172,6 +222,7 @@ pub fn object_lines(objs: &[Obj], max: usize) -> String {
         let [r0, c0, r1, c1] = o.cells;
         let rows = if r1 > r0 { format!("r{r0}-{r1}") } else { format!("r{r0}") };
         let mut line = format!("#{:<3} {:<5} {}  {:<8} c{c0}-{c1}", o.id, o.kind.as_str(), o.zone, rows);
+        if o.clipped { line.push_str(" (clipped)"); }
         if let Some(t) = &o.text {
             let first = t.lines().next().unwrap_or("");
             let mut shown: String = first.chars().take(MAX_TEXT).collect();
@@ -193,4 +244,23 @@ pub fn object_lines(objs: &[Obj], max: usize) -> String {
         let _ = writeln!(s, "… {} more objects not listed (raise max_objects)", objs.len() - max);
     }
     s
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn crossing_text_is_clipped_without_renumbering_the_object() {
+        let screen = Screen::from_ansi_rows("PRIVATEvisibleSECRET", 20, 1);
+        let zones = Zones::new(1, 1, 1, 20);
+        let objects = screen_objects(&screen, &zones);
+        let id = objects.iter().find(|o| o.text.as_deref() == Some("PRIVATEvisibleSECRET")).unwrap().id;
+        let partial = select_objects(objects, Some([0,7,0,13]), &zones, Some(&screen));
+        let text = partial.iter().find(|o| o.id == id).unwrap();
+        assert!(text.clipped);
+        assert_eq!(text.cells, [0,7,0,13]);
+        assert_eq!(text.center, (0,10));
+        assert_eq!(text.text.as_deref(), Some("visible"));
+    }
 }

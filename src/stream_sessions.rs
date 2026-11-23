@@ -11,6 +11,12 @@ use serde_json::{json, Value};
 const MAX_SESSIONS: usize = 8;
 const INITIAL_WAIT: Duration = Duration::from_secs(10);
 
+#[derive(Clone)]
+pub struct View {
+    pub region: crate::region::Region,
+    pub zones: (usize, usize),
+}
+
 struct Frame {
     seq: u64,
     update: Value,
@@ -21,6 +27,9 @@ struct Frame {
 #[derive(Default)]
 struct State {
     latest: Option<Frame>,
+    previous: Option<(crate::screen::Screen, u64)>,
+    changed_at: Vec<u64>,
+    resized_at: u64,
     ended: bool,
     error: Option<String>,
     source: Option<SourceFrame>,
@@ -93,7 +102,29 @@ impl Session {
         if state.latest.as_ref().is_some_and(|old| seq <= old.seq) {
             return Err("stream sequence did not advance".into());
         }
-        // Exactly one delta and one complete baseline survive, regardless of producer/reader speed.
+        let previous = state.latest.take();
+        if previous.as_ref().is_none_or(|old| old.screen.cols != screen.cols || old.screen.rows != screen.rows) {
+            state.changed_at = vec![seq; screen.cells.len()];
+            state.resized_at = seq;
+        } else if let Some(old) = &previous {
+            for (index, (before, after)) in old.screen.cells.iter().zip(&screen.cells).enumerate() {
+                if before != after { state.changed_at[index] = seq; }
+            }
+            if old.screen.cursor != screen.cursor {
+                for (row,col) in [old.screen.cursor, screen.cursor].into_iter().flatten() {
+                    if row < screen.rows && col < screen.cols { state.changed_at[row*screen.cols+col] = seq; }
+                }
+            }
+        }
+        for rect in crate::vision_stream::motion_regions(&update) {
+            for row in rect[0]..=rect[2].min(screen.rows.saturating_sub(1)) {
+                for col in rect[1]..=rect[3].min(screen.cols.saturating_sub(1)) {
+                    state.changed_at[row*screen.cols+col] = seq;
+                }
+            }
+        }
+        state.previous = previous.map(|old| (old.screen, old.seq));
+        // Bounded retained screens and per-cell stamps support independent regional readers.
         state.latest = Some(Frame {
             seq,
             update,
@@ -249,10 +280,11 @@ impl Session {
 
     fn input(
         &self, id: &str, key: Option<&str>, text: Option<&str>, click: Option<(usize, usize)>,
-        after_seq: Option<u64>, timeout_ms: u64,
+        after_seq: Option<u64>, timeout_ms: u64, view: Option<&View>,
     ) -> Result<Value, String> {
         validate_input(key, text, click, timeout_ms)?;
         let watermark;
+        let mut regional_base_unchanged = false;
         {
             // Input and stop share this lock; once cancellation is set no new dispatch can begin.
             let input = self.input.lock().unwrap();
@@ -267,6 +299,11 @@ impl Session {
                 }
                 let frame = state.latest.as_ref().ok_or("stream has no visual baseline")?;
                 watermark = frame.seq;
+                if let Some(view) = view {
+                    let rect = view.region.resolve(frame.screen.rows, frame.screen.cols, view.zones)?;
+                    regional_base_unchanged = after_seq.is_some_and(|after| state.resized_at <= after &&
+                        !(rect[0]..=rect[2]).any(|row| (rect[1]..=rect[3]).any(|col| state.changed_at[row*frame.screen.cols+col] > after)));
+                }
                 if after_seq.is_some_and(|seq| seq > watermark) {
                     return Err(format!("after_seq exceeds the current sequence {watermark}"));
                 }
@@ -281,24 +318,65 @@ impl Session {
             handle.dispatch(key, text, click)
                 .map_err(|error| format!("input dispatch failed; delivery is unverified and was not retried: {error}"))?;
         }
-        self.input_receipt(id, watermark, after_seq, timeout_ms)
+        self.input_receipt(id, watermark, after_seq, timeout_ms, view, regional_base_unchanged)
     }
 
-    fn input_receipt(&self, id: &str, watermark: u64, after_seq: Option<u64>, timeout_ms: u64) -> Result<Value, String> {
+    fn input_receipt(&self, id: &str, watermark: u64, after_seq: Option<u64>, timeout_ms: u64, view: Option<&View>, regional_base_unchanged: bool) -> Result<Value, String> {
         // Observe after the pre-dispatch watermark; another producer event may be unrelated to input.
-        let mut receipt = self.read(id, Some(watermark), Duration::from_millis(timeout_ms))?;
-        if after_seq != Some(watermark) {
+        let mut receipt = self.read_view(id, Some(watermark), Duration::from_millis(timeout_ms), view).map_err(|error| format!("input dispatched once; observation failed: {error}"))?;
+        if after_seq != Some(watermark) && !regional_base_unchanged {
             // A consumer without the pre-dispatch screen cannot apply a delta based on that screen.
             // Even on timeout, do not advance its cursor without supplying the corresponding grid.
             let timed_out = receipt["timed_out"].clone();
-            receipt = self.read(id, None, Duration::ZERO)?;
+            receipt = self.read_view(id, None, Duration::ZERO, view)?;
             receipt["resync"] = json!(after_seq.is_some());
             receipt["timed_out"] = timed_out;
+        }
+        if regional_base_unchanged && receipt["update"]["type"] == "delta" {
+            receipt["update"]["base_seq"] = json!(after_seq);
         }
         receipt["dispatched"] = json!(true);
         receipt["watermark_seq"] = json!(watermark);
         receipt["effect"] = json!("unverified");
         Ok(receipt)
+    }
+
+    fn read_view(&self, id: &str, after_seq: Option<u64>, timeout: Duration, view: Option<&View>) -> Result<Value, String> {
+        let Some(view) = view else { return self.read(id, after_seq, timeout); };
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(frame) = &state.latest {
+                let rect = view.region.resolve(frame.screen.rows, frame.screen.cols, view.zones)?;
+                if after_seq.is_some_and(|after| after > frame.seq) {
+                    return Err(format!("after_seq exceeds the current sequence {}",frame.seq));
+                }
+                let changed = after_seq.is_none_or(|after| state.resized_at > after ||
+                    (rect[0]..=rect[2]).any(|row| (rect[1]..=rect[3]).any(|col| state.changed_at[row*frame.screen.cols+col] > after)));
+                if changed {
+                    let previous = after_seq.and_then(|after| state.previous.as_ref().filter(|(_,seq)| *seq == after))
+                        .filter(|(screen,_)| screen.cols == frame.screen.cols && screen.rows == frame.screen.rows);
+                    let resync = after_seq.is_some() && previous.is_none();
+                    let update = crate::vision_stream::encode_region(&frame.screen, previous.map(|(screen,seq)|(screen,*seq)), &frame.update, rect)?;
+                    if let Some(update) = update {
+                        return Ok(json!({"session_id":id,"seq":frame.seq,"region":rect,
+                            "baseline": update["type"] == "keyframe", "resync":resync,"update":update,
+                            "ended":state.ended,"error":state.error,"timed_out":false}));
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let cancelled = self.cancelled.load(Ordering::Acquire);
+            if state.ended || cancelled || remaining.is_zero() {
+                let rect = state.latest.as_ref().map(|frame| view.region.resolve(frame.screen.rows,frame.screen.cols,view.zones)).transpose()?;
+                return Ok(json!({"session_id":id,"seq":state.latest.as_ref().map(|frame|frame.seq),"region":rect,
+                    "baseline":false,"resync":false,"update":null,"ended":state.ended,"error":state.error,
+                    "cancelled":cancelled,"timed_out":!state.ended && !cancelled}));
+            }
+            // Always sleep on the producer condition after an irrelevant update; no cursor spin.
+            let (next,_) = self.changed.wait_timeout(state,remaining).unwrap();
+            state = next;
+        }
     }
 
     fn read(&self, id: &str, after_seq: Option<u64>, timeout: Duration) -> Result<Value, String> {
@@ -402,8 +480,9 @@ impl Sessions {
         json!({"sessions":entries})
     }
 
-    pub fn start(&self, argv: Vec<String>, cols: u16, rows: u16) -> Result<Value, String> {
+    pub fn start(&self, argv: Vec<String>, cols: u16, rows: u16, view: Option<View>) -> Result<Value, String> {
         crate::stream::validate(&argv, cols, rows)?;
+        if let Some(view) = &view { view.region.resolve(rows as usize, cols as usize, view.zones)?; }
         let id = format!(
             "stream-{}-{}",
             std::process::id(),
@@ -447,7 +526,7 @@ impl Sessions {
         }
         sessions.insert(id.clone(), session.clone());
         drop(sessions);
-        match session.read(&id, None, INITIAL_WAIT) {
+        match session.read_view(&id, None, INITIAL_WAIT, view.as_ref()) {
             Ok(initial) if !initial["update"].is_null() => Ok(initial),
             result => {
                 self.stop(&id)?;
@@ -462,7 +541,7 @@ impl Sessions {
         }
     }
 
-    pub fn read(&self, id: &str, after_seq: Option<u64>, timeout_ms: u64) -> Result<Value, String> {
+    pub fn read(&self, id: &str, after_seq: Option<u64>, timeout_ms: u64, view: Option<View>) -> Result<Value, String> {
         if timeout_ms > 10_000 {
             return Err("timeout_ms must be between 0 and 10000".into());
         }
@@ -473,19 +552,19 @@ impl Sessions {
             .get(id)
             .cloned()
             .ok_or_else(|| format!("unknown stream {id}"))?;
-        session.read(id, after_seq, Duration::from_millis(timeout_ms))
+        session.read_view(id, after_seq, Duration::from_millis(timeout_ms), view.as_ref())
     }
 
     pub fn input(
         &self, id: &str, key: Option<&str>, text: Option<&str>, click: Option<(usize, usize)>,
-        after_seq: Option<u64>, timeout_ms: u64,
+        after_seq: Option<u64>, timeout_ms: u64, view: Option<View>,
     ) -> Result<Value, String> {
         validate_input(key, text, click, timeout_ms)?;
         let session = self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| format!("unknown stream {id}"))?;
         let _foreground = session.foreground.lock().unwrap();
         session.check_live()?;
         session.stop_guard()?;
-        session.input(id, key, text, click, after_seq, timeout_ms)
+        session.input(id, key, text, click, after_seq, timeout_ms, view.as_ref())
     }
 
     fn get(&self, id: &str) -> Result<Arc<Session>, String> {
@@ -621,6 +700,51 @@ mod tests {
     }
 
     #[test]
+    fn regional_reads_skip_outside_updates_resync_and_preserve_same_grid_motion() {
+        let session = Session::new();
+        let view = View { region:crate::region::Region::Rect([0,0,0,5]), zones:(3,4) };
+        let mut screen = crate::screen::Screen::from_ansi_rows("hello       outside",24,2);
+        screen.cursor = None;
+        let event = |seq| json!({"seq":seq,"type":"delta","t_ms":seq*200});
+        session.publish(event(1),json!({}),&screen).unwrap();
+        let first = session.read_view("test",None,Duration::ZERO,Some(&view)).unwrap();
+        assert_eq!(first["update"]["type"],"keyframe");
+        assert_eq!(first["region"],json!([0,0,0,5]));
+        assert!(!first.to_string().contains("outside"));
+        screen.cells[24].ch = "X".into();
+        session.publish(event(2),json!({}),&screen).unwrap();
+        let began = Instant::now();
+        let quiet = session.read_view("test",Some(1),Duration::from_millis(25),Some(&view)).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(20));
+        assert_eq!(quiet["seq"],2);
+        assert_eq!(quiet["timed_out"],true);
+        assert!(quiet["update"].is_null());
+        let input = session.input_receipt("test",2,Some(1),0,Some(&view),true).unwrap();
+        assert!(input["update"].is_null());
+        assert_eq!(input["dispatched"],true);
+        screen.cells[0].ch = "H".into();
+        session.publish(event(3),json!({}),&screen).unwrap();
+        let changed = session.read_view("test",Some(2),Duration::ZERO,Some(&view)).unwrap();
+        assert!(!changed["update"].is_null());
+        for run in changed["update"]["runs"].as_array().unwrap() {
+            assert_eq!(run["row"],0);
+            assert!(run["col"].as_u64().unwrap() <= 5);
+        }
+        let stale = session.read_view("test",Some(1),Duration::ZERO,Some(&view)).unwrap();
+        assert_eq!(stale["resync"],true);
+        assert_eq!(stale["update"]["type"],"keyframe");
+        let mut bounce = event(4);
+        bounce["motion"] = json!({"velocity_changes":[{"marker_id":"m1","from_pos":[0,2],"at_pos":[0,3],"reversal":true}],"velocity":[],"occluded":[]});
+        session.publish(bounce,json!({}),&screen).unwrap();
+        let motion = session.read_view("test",Some(3),Duration::ZERO,Some(&view)).unwrap();
+        assert!(!motion["update"].is_null());
+        assert_eq!(motion["update"]["motion"]["direction_reversals"],1);
+        assert!(session.read_view("test",Some(5),Duration::ZERO,Some(&view)).is_err());
+        let switched = View { region:crate::region::Region::Rect([1,0,1,2]), zones:(3,4) };
+        assert_eq!(session.read_view("test",None,Duration::ZERO,Some(&switched)).unwrap()["update"]["type"],"keyframe");
+    }
+
+    #[test]
     fn full_text_wait_latches_transient_source_frames() {
         let session = Arc::new(Session::new());
         let waiter = session.clone();
@@ -745,7 +869,7 @@ mod tests {
     fn input_timeout_never_advances_an_unknown_or_stale_screen_without_its_baseline() {
         let session = Session::new();
         publish(&session, 3);
-        let current = session.input_receipt("test", 3, Some(3), 0).unwrap();
+        let current = session.input_receipt("test", 3, Some(3), 0, None, false).unwrap();
         assert_eq!(current["dispatched"], true);
         assert_eq!(current["watermark_seq"], 3);
         assert_eq!(current["effect"], "unverified");
@@ -753,7 +877,7 @@ mod tests {
         assert_eq!(current["seq"], 3);
         assert!(current["update"].is_null());
         for cursor in [None, Some(1)] {
-            let receipt = session.input_receipt("test", 3, cursor, 0).unwrap();
+            let receipt = session.input_receipt("test", 3, cursor, 0, None, false).unwrap();
             assert_eq!(receipt["dispatched"], true);
             assert_eq!(receipt["seq"], 3);
             assert_eq!(receipt["timed_out"], true);
@@ -763,10 +887,10 @@ mod tests {
             assert_eq!(receipt["update"]["cells"], json!([3]));
         }
         publish(&session, 4);
-        let next = session.input_receipt("test", 3, Some(3), 0).unwrap();
+        let next = session.input_receipt("test", 3, Some(3), 0, None, false).unwrap();
         assert_eq!(next["update"]["type"], "delta");
         assert_eq!(next["timed_out"], false);
-        let stale = session.input_receipt("test", 3, Some(1), 0).unwrap();
+        let stale = session.input_receipt("test", 3, Some(1), 0, None, false).unwrap();
         assert_eq!(stale["update"]["type"], "keyframe");
         assert_eq!(stale["resync"], true);
     }
@@ -784,7 +908,7 @@ mod tests {
         assert_eq!(sessions.snapshot_screen("test").unwrap().1, 8);
         sessions.stop("test").unwrap();
         assert!(sessions.snapshot_screen("test").is_err());
-        assert!(sessions.input("test", Some("Right"), None, None, None, 0).is_err());
-        assert!(session.input("test", Some("Right"), None, None, None, 0).unwrap_err().contains("stopped"));
+        assert!(sessions.input("test", Some("Right"), None, None, None, 0, None).is_err());
+        assert!(session.input("test", Some("Right"), None, None, None, 0, None).unwrap_err().contains("stopped"));
     }
 }

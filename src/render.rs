@@ -199,36 +199,49 @@ pub const LEFT: i32 = 56;
 /// Screen image framed by rulers (columns every 5, every row), with zone lines and letters, and
 /// numbered object outlines. Tags sit left of each object, or at a box's top-right corner.
 pub fn overlay(screen: &RgbImage, cols: usize, rows: usize, objs: &[Obj], zones: &Zones, fonts: &Fonts) -> RgbImage {
-    let (sw, sh) = (screen.width() as i32, screen.height() as i32);
-    let (cw, ch) = (sw as f32 / cols as f32, sh as f32 / rows as f32);
+    overlay_region(screen, cols, rows, objs, zones, fonts, [0, 0, rows - 1, cols - 1])
+}
+
+/// Draw the selected cells using absolute screen coordinates for the rulers and zone labels.
+pub fn overlay_region(screen: &RgbImage, cols: usize, rows: usize, objs: &[Obj], zones: &Zones, fonts: &Fonts, region: [usize; 4]) -> RgbImage {
+    let [top, left, bottom, right] = region;
+    let (cw, ch) = (screen.width() as f32 / cols as f32, screen.height() as f32 / rows as f32);
+    let (px, py) = (|c: f32| (c * cw).round() as i32, |r: f32| (r * ch).round() as i32);
+    let (x0, y0) = (px(left as f32), py(top as f32));
+    let (sw, sh) = (px((right + 1) as f32) - x0, py((bottom + 1) as f32) - y0);
     let mut img = RgbImage::from_pixel((sw + LEFT + 4) as u32, (sh + TOP + 4) as u32, Px([12, 12, 12]));
-    image::imageops::replace(&mut img, screen, LEFT as i64, TOP as i64);
-    let (cx, cy) = (|c: f32| LEFT + (c * cw).round() as i32, |r: f32| TOP + (r * ch).round() as i32);
+    let crop = image::imageops::crop_imm(screen, x0 as u32, y0 as u32, sw as u32, sh as u32);
+    image::imageops::replace(&mut img, &*crop, LEFT as i64, TOP as i64);
+    let (cx, cy) = (|c: f32| LEFT + px(c) - x0, |r: f32| TOP + py(r) - y0);
     let ruler = Rgb(200, 200, 200);
     let small = 11.0;
-    for c in 0..cols {
+    for c in left..=right {
         let x = cx(c as f32 + 0.5);
         fill_rect(&mut img, x, TOP - 4, 1, 3, Rgb(140, 140, 140), 1.0);
-        if c % 5 == 0 {
+        if c % 5 == 0 || c == left {
             let label = c.to_string();
             let w = fonts.text(&mut RgbImage::new(1, 1), &label, 0.0, 0.0, small, ruler);
             fonts.text(&mut img, &label, x as f32 - w / 2.0, 2.0, small, ruler);
         }
     }
-    for r in 0..rows {
+    for r in top..=bottom {
         let label = r.to_string();
         fonts.text(&mut img, &label, 2.0, cy(r as f32 + 0.5) as f32 - small * 0.6, small, ruler);
     }
     let zone = Rgb(255, 0, 255);
     for &e in &zones.col_edges[1..zones.col_edges.len() - 1] {
+        if e < left || e > right { continue; }
         fill_rect(&mut img, cx(e as f32) - 1, TOP, 2, sh, zone, 0.45);
     }
     for &e in &zones.row_edges[1..zones.row_edges.len() - 1] {
+        if e < top || e > bottom { continue; }
         fill_rect(&mut img, LEFT, cy(e as f32) - 1, sw, 2, zone, 0.45);
     }
     for zi in 0..zones.rows {
         for zj in 0..zones.cols {
-            let (x, y) = (cx(zones.col_edges[zj] as f32), cy(zones.row_edges[zi] as f32));
+            if zones.col_edges[zj] > right || zones.col_edges[zj+1] <= left ||
+               zones.row_edges[zi] > bottom || zones.row_edges[zi+1] <= top { continue; }
+            let (x, y) = (cx(zones.col_edges[zj].max(left) as f32), cy(zones.row_edges[zi].max(top) as f32));
             let letter = zones.letter(zi, zj).to_string();
             fill_rect(&mut img, x, y, 17, 19, Rgb(120, 0, 120), 0.6);
             fonts.text(&mut img, &letter, x as f32 + 3.0, y as f32 + 1.0, 15.0, Rgb(255, 220, 255));
