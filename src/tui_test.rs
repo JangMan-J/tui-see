@@ -734,4 +734,12 @@ mod tests {
         assert_eq!(screen.text(0, 0, 5), "界界界");
         assert_eq!(screen.at(0, 6).ch, "");
     }
+
+    #[test]
+    fn repeat_count_is_bounded_for_malformed_large_parameters() {
+        let mut graphics = DecGraphics::default();
+        let input = b"A\x1b[999999999999999999999999999999b";
+        let output = graphics.translate(input);
+        assert_eq!(output.len(), input.len() + usize::from(u16::MAX));
+    }
 }
