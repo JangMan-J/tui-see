@@ -344,14 +344,14 @@ def check_controls(client):
         quiet = call_tool(client, "delta", session_id=session, min_delivery_ms=0)
         assert quiet["structuredContent"]["kind"] == "no_change", quiet
         assert not any(item["type"] == "image" for item in quiet["content"]), quiet
-        text_keyframe = call_tool(client, "delta", session_id=session, keyframe=True)
+        text_keyframe = call_tool(client, "delta", session_id=session, keyframe=True, image=False)
         assert text_keyframe["structuredContent"]["keyframe"], text_keyframe
         assert not any(item["type"] == "image" for item in text_keyframe["content"]), text_keyframe
 
-        held = call("steer", session_id=session, row=3, col=4, safe_hold=True, timeout_ms=2000)
+        held = call("steer", session_id=session, row=3, col=4, safe_hold=True, hold_bounds=[1, 1, 5, 7], timeout_ms=2000)
         assert held["stage"] == "arrived" and held["guard_armed"], held
         status = call("guard", session_id=session, status=True)
-        assert status["status"] == "armed", status
+        assert status["status"] == "armed" and status["bounds"] == [1, 1, 5, 7], status
         stopped = call("guard", session_id=session, stop=True)
         assert stopped["status"] == "stopped" and stopped["stop_reason"] == "disarmed", stopped
 

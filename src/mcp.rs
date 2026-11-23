@@ -142,6 +142,8 @@ pub struct SteerParams {
     pub avoid_glyph: Option<Vec<String>>,
     /// Arm a bounded background guard when steering completes. Default false.
     pub safe_hold: Option<bool>,
+    /// Inclusive guard rectangle [top,left,bottom,right] after arrival. Requires safe_hold.
+    pub hold_bounds: Option<[usize;4]>,
     /// Overall deadline, 1..60000 milliseconds. Default 5000.
     pub timeout_ms: Option<u64>,
     /// Maximum age of motion evidence in milliseconds. Default 5000.
@@ -330,7 +332,7 @@ impl Server {
     async fn steer(&self, Parameters(p): Parameters<SteerParams>) -> Result<CallToolResult, rmcp::ErrorData> {
         let target = match coordinate_pair(p.row,p.col,"destination") { Ok(target) => target, Err(error) => return fail(error) };
         let streams = self.streams.clone();
-        match tokio::task::spawn_blocking(move || streams.steer(&p.session_id,target,&p.avoid_glyph.unwrap_or_default(),p.safe_hold.unwrap_or(false),p.timeout_ms.unwrap_or(5000),p.max_stale_ms.unwrap_or(5000))).await {
+        match tokio::task::spawn_blocking(move || streams.steer(&p.session_id,target,&p.avoid_glyph.unwrap_or_default(),p.safe_hold.unwrap_or(false),p.hold_bounds,p.timeout_ms.unwrap_or(5000),p.max_stale_ms.unwrap_or(5000))).await {
             Ok(Ok(value)) => Ok(control_result(value)), Ok(Err(error)) => fail(error), Err(error) => fail(format!("steer: {error}")),
         }
     }

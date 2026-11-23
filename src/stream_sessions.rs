@@ -524,13 +524,26 @@ impl Sessions {
         Ok(value)
     }
 
-    pub fn steer(&self, id: &str, target: Option<[usize;2]>, avoid: &[String], safe_hold: bool, timeout_ms: u64, max_stale_ms: u64) -> Result<Value, String> {
+    pub fn steer(&self, id: &str, target: Option<[usize;2]>, avoid: &[String], safe_hold: bool, hold_bounds: Option<[usize;4]>, timeout_ms: u64, max_stale_ms: u64) -> Result<Value, String> {
         let session = self.get(id)?;
         let _foreground = session.foreground.lock().unwrap();
         session.check_live()?;
+        let hold = crate::guard::Options { avoid: avoid.to_vec(), ttl_ms:60000, max_actions:64, max_stale_ms, bounds:hold_bounds };
+        if let Some([top,left,bottom,right]) = hold_bounds {
+            if !safe_hold { return Err("hold_bounds requires safe_hold".into()); }
+            crate::guard::validate(&hold)?;
+            let state = session.state.lock().unwrap();
+            let source = state.source.as_ref().ok_or("stream has no source frame")?;
+            if bottom >= source.screen.rows || right >= source.screen.cols {
+                return Err("hold_bounds exceeds the viewport".into());
+            }
+            if target.is_some_and(|[r,c]| !(top..=bottom).contains(&r) || !(left..=right).contains(&c)) {
+                return Err("destination must be inside hold_bounds".into());
+            }
+        }
         session.stop_guard()?;
         let mut value = crate::steer::steer(session.as_ref(), target, avoid, safe_hold, timeout_ms, max_stale_ms, || {
-            session.arm_guard(crate::guard::Options { avoid: avoid.to_vec(), ttl_ms:60000, max_actions:64, max_stale_ms, bounds:None })
+            session.arm_guard(hold)
         })?;
         value["session_id"] = json!(id);
         Ok(value)

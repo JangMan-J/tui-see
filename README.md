@@ -59,7 +59,7 @@ A successful input receipt means Tuisee dispatched the action once. The next vis
 
 Use the `session_id` returned by `stream_start` for each operation. Choose `act_at` for a cursor that moves one step per key. For example, an agent can request arrival at row 4, column 8, with an optional Enter at the destination. The control loop checks intermediate cells and reports the reason if movement stalls, diverges, or becomes ambiguous.
 
-Use `steer` for a marker that continues moving after a keypress. The optional guard uses the marker’s observed or retained heading to check the next cell and nearby wall. It tries an unobstructed perpendicular turn and logs actions. The surrounding detected box supplies the default boundary. Optional inclusive `bounds` in the order top, left, bottom, right can narrow the permitted area. TTL, action limits and explicit stop bound the worker’s lifetime.
+Use `steer` for a marker that continues moving after a keypress. The optional guard uses the marker’s observed or retained heading to check the next cell and nearby wall. It tries an unobstructed perpendicular turn and logs actions. The surrounding detected box supplies the default boundary. Optional inclusive `bounds` in the order top, left, bottom, right can narrow the permitted area. Pass the same rectangle as `hold_bounds` to `steer` with `safe_hold: true` to arm it at arrival in the same call. TTL, action limits and explicit stop bound the worker’s lifetime.
 
 ## Inspect a screenshot
 
