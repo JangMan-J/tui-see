@@ -129,3 +129,38 @@ pub fn monotonic_ns() -> u64 {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
+
+/// Drive a recorder from the same owned terminal as the MCP stream. Frame times and
+/// fixture oracle events share CLOCK_MONOTONIC. Idle ticks let the engine fire its wakes.
+pub fn capture(
+    program: &[String], cols: u16, rows: u16, duration: Option<std::time::Duration>,
+    oracle: Option<&Path>, cancelled: &std::sync::atomic::AtomicBool,
+    mut tick: impl FnMut(Option<Screen>, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::stream::validate(program, cols, rows)?;
+    use std::sync::atomic::Ordering;
+    let start = monotonic_ns();
+    let mut args = vec!["env".into(), format!("TUISEE_T0_NS={start}")];
+    if let Some(path) = oracle {
+        let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+        args.push(format!("TUISEE_ORACLE={}", path.display()));
+    }
+    args.extend_from_slice(program);
+    let handle = std::cell::OnceCell::new();
+    let mut quit_at = None;
+    crate::tui_test::run_with_input(&args, cols, rows, cancelled,
+        |input| { let _ = handle.set(input); Ok(()) },
+        |screen, _| {
+            let now = monotonic_ns().saturating_sub(start);
+            if duration.is_some_and(|limit| std::time::Duration::from_nanos(now) >= limit) {
+                if oracle.is_some() && quit_at.is_none() {
+                    // Fixtures can flush their oracle on q before session teardown.
+                    if let Some(input) = handle.get() { let _ = input.dispatch(None, Some("q"), None); }
+                    quit_at = Some(now);
+                } else if quit_at.is_none_or(|at| now.saturating_sub(at) >= 200_000_000) {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+            }
+            tick(screen, now)
+        })
+}

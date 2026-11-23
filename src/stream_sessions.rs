@@ -23,6 +23,28 @@ struct State {
     latest: Option<Frame>,
     ended: bool,
     error: Option<String>,
+    source: Option<SourceFrame>,
+    source_revision: u64,
+    next_waiter: u64,
+    waiters: HashMap<u64, TextWaiter>,
+}
+
+struct SourceFrame {
+    screen: crate::screen::Screen,
+    observation: Value,
+    text: String,
+    source_ms: u64,
+    received: Instant,
+}
+
+struct TextWaiter {
+    contains: String,
+    matched_revision: Option<u64>,
+}
+
+struct GuardRun {
+    stop: Arc<AtomicBool>,
+    worker: JoinHandle<()>,
 }
 
 struct Session {
@@ -31,6 +53,12 @@ struct Session {
     state: Mutex<State>,
     changed: Condvar,
     worker: Mutex<Option<JoinHandle<()>>>,
+    started: Instant,
+    argv: Mutex<Vec<String>>,
+    delta: Mutex<crate::delta::DeltaState>,
+    foreground: Mutex<()>,
+    guard: Mutex<Option<GuardRun>>,
+    guard_receipt: Mutex<Value>,
 }
 
 impl Session {
@@ -41,6 +69,12 @@ impl Session {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             worker: Mutex::new(None),
+            started: Instant::now(),
+            argv: Mutex::new(Vec::new()),
+            delta: Mutex::new(crate::delta::DeltaState::default()),
+            foreground: Mutex::new(()),
+            guard: Mutex::new(None),
+            guard_receipt: Mutex::new(json!({"status":"stopped", "stage":"disarmed", "steps":[]})),
         }
     }
 
@@ -77,6 +111,130 @@ impl Session {
             state.error = result.err();
         }
         self.changed.notify_all();
+    }
+
+    fn source(&self, screen: &crate::screen::Screen, observation: &Value, source_ms: u64) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) { return Err("stream stopped".into()); }
+        let text = (0..screen.rows).map(|row| screen.text(row, 0, screen.cols)).collect::<Vec<_>>().join("\n");
+        let mut state = self.state.lock().unwrap();
+        state.source_revision = state.source_revision.saturating_add(1);
+        let revision = state.source_revision;
+        for waiter in state.waiters.values_mut() {
+            if waiter.matched_revision.is_none() && text.contains(&waiter.contains) {
+                waiter.matched_revision = Some(revision);
+            }
+        }
+        self.delta.lock().unwrap().ingest(screen, self.elapsed_ms());
+        state.source = Some(SourceFrame { screen: screen.clone(), observation: observation.clone(), text, source_ms, received: Instant::now() });
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn elapsed_ms(&self) -> u64 { self.started.elapsed().as_millis().min(u64::MAX as u128) as u64 }
+
+    fn check_live(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) { return Err("stream stopped".into()); }
+        if self.state.lock().unwrap().ended { return Err("stream has ended".into()); }
+        Ok(())
+    }
+
+    fn observation(&self) -> Result<Value, String> {
+        self.check_live()?;
+        let state = self.state.lock().unwrap();
+        let source = state.source.as_ref().ok_or("stream has no source frame")?;
+        let age = source.received.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let mut value = source.observation.clone();
+        for list in ["markers", "chips"] {
+            for marker in value[list].as_array_mut().into_iter().flatten() {
+                if let Some(velocity_age) = marker["velocity_age_ms"].as_u64() {
+                    marker["velocity_age_ms"] = json!(velocity_age.saturating_add(age));
+                }
+            }
+        }
+        value["source_revision"] = json!(state.source_revision);
+        value["observed_at_ms"] = json!(source.source_ms);
+        value["source_age_ms"] = json!(age);
+        Ok(value)
+    }
+
+    fn dispatch_key(&self, key: &str) -> Result<Value, String> {
+        validate_input(Some(key), None, None, 0)?;
+        let input = self.input.lock().unwrap();
+        self.check_live()?;
+        let handle = input.as_ref().ok_or("stream input is unavailable")?;
+        handle.dispatch(Some(key), None, None)?;
+        Ok(json!({"stage":"backend-dispatched", "key":key, "effect":"unknown"}))
+    }
+
+    fn wait_text(&self, id: &str, contains: &str, timeout_ms: u64) -> Result<Value, String> {
+        if contains.is_empty() || contains.len() > 4096 || contains.contains('\0') {
+            return Err("contains must contain 1..4096 bytes without NUL".into());
+        }
+        if timeout_ms > 10000 { return Err("timeout_ms must be between 0 and 10000".into()); }
+        let began = Instant::now();
+        let deadline = began + Duration::from_millis(timeout_ms);
+        let mut state = self.state.lock().unwrap();
+        if state.waiters.len() >= 32 { return Err("at most 32 text waits may be active per stream".into()); }
+        let token = state.next_waiter;
+        state.next_waiter = token.wrapping_add(1);
+        let matched = state.source.as_ref().is_some_and(|source| source.text.contains(contains)).then_some(state.source_revision);
+        state.waiters.insert(token, TextWaiter { contains: contains.into(), matched_revision: matched });
+        loop {
+            let matched = state.waiters[&token].matched_revision;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let cancelled = self.cancelled.load(Ordering::Acquire);
+            if matched.is_some() || state.ended || cancelled || remaining.is_zero() {
+                state.waiters.remove(&token);
+                return Ok(json!({"session_id":id, "contains":contains, "matched":matched.is_some(),
+                    "source_revision":matched.unwrap_or(state.source_revision), "elapsed_ms":began.elapsed().as_millis() as u64,
+                    "ended":state.ended, "cancelled":cancelled, "timed_out":matched.is_none() && !state.ended && !cancelled && remaining.is_zero()}));
+            }
+            let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
+    }
+
+    fn stop_guard(&self) -> Result<Value, String> {
+        let run = self.guard.lock().unwrap().take();
+        if let Some(run) = run {
+            run.stop.store(true, Ordering::Release);
+            let _ = run.worker.join();
+        }
+        let mut receipt = self.guard_receipt.lock().unwrap();
+        if receipt["status"] == "armed" || receipt["stage"] == "armed" {
+            receipt["status"] = json!("stopped");
+            receipt["stage"] = json!("disarmed");
+            receipt["stop_reason"] = json!("stopped");
+        }
+        Ok(receipt.clone())
+    }
+
+    fn arm_guard(self: &Arc<Self>, options: crate::guard::Options) -> Result<Value, String> {
+        self.check_live()?;
+        self.stop_guard()?;
+        let initial = crate::guard::prepare(self.as_ref(), &options)?;
+        *self.guard_receipt.lock().unwrap() = initial.clone();
+        if initial["stage"] == "refused" { return Ok(initial); }
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let target = self.clone();
+        let first = initial.clone();
+        let worker = std::thread::Builder::new().name("tuisee-guard".into()).spawn(move || {
+            let result = crate::guard::worker(target.as_ref(), &options, &worker_stop, first, |value| {
+                *target.guard_receipt.lock().unwrap() = value;
+            });
+            match result {
+                Ok(value) => *target.guard_receipt.lock().unwrap() = value,
+                Err(error) => {
+                    let mut receipt = target.guard_receipt.lock().unwrap();
+                    receipt["status"] = json!("stopped");
+                    receipt["stage"] = json!("refused");
+                    receipt["reason"] = json!(error);
+                }
+            }
+        }).map_err(|error| format!("cannot start guard: {error}"))?;
+        *self.guard.lock().unwrap() = Some(GuardRun { stop, worker });
+        Ok(initial)
     }
 
     fn enable_input(&self, handle: crate::tui_test::InputHandle) -> Result<(), String> {
@@ -166,11 +324,12 @@ impl Session {
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if state.ended || remaining.is_zero() {
+            if state.ended || self.cancelled.load(Ordering::Acquire) || remaining.is_zero() {
                 return Ok(json!({
                     "session_id": id, "seq": state.latest.as_ref().map(|frame| frame.seq),
                     "baseline": false, "resync": false, "update": null,
-                    "ended": state.ended, "error": state.error, "timed_out": !state.ended,
+                    "ended": state.ended, "error": state.error, "cancelled": self.cancelled.load(Ordering::Acquire),
+                    "timed_out": !state.ended && !self.cancelled.load(Ordering::Acquire),
                 }));
             }
             let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
@@ -179,21 +338,30 @@ impl Session {
     }
 
     fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.changed.notify_all();
+        let _ = self.stop_guard();
         let mut input = self.input.lock().unwrap();
         if let Some(handle) = input.take() {
             handle.disable();
         }
-        self.cancelled.store(true, Ordering::Release);
-        self.changed.notify_all();
     }
 
     fn stop(&self) {
         self.cancel();
+        let _foreground = self.foreground.lock().unwrap();
+        let _ = self.stop_guard();
         if let Some(worker) = self.worker.lock().unwrap().take() {
             let _ = worker.join();
         }
         self.finish(Ok(()));
     }
+}
+
+impl crate::act_at::Target for Session {
+    fn observe(&self) -> Result<Value, String> { self.observation() }
+    fn key(&self, key: &str) -> Result<Value, String> { self.dispatch_key(key) }
+    fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
 }
 
 fn validate_input(key: Option<&str>, text: Option<&str>, click: Option<(usize, usize)>, timeout_ms: u64) -> Result<(), String> {
@@ -220,6 +388,20 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    pub fn list(&self) -> Value {
+        let sessions = self.sessions.lock().unwrap();
+        let mut entries: Vec<Value> = sessions.iter().map(|(id, session)| {
+            let state = session.state.lock().unwrap();
+            let screen = state.source.as_ref().map(|source| &source.screen)
+                .or_else(|| state.latest.as_ref().map(|frame| &frame.screen));
+            json!({"session_id":id, "argv":*session.argv.lock().unwrap(),
+                "cols":screen.map(|screen|screen.cols), "rows":screen.map(|screen|screen.rows),
+                "seq":state.latest.as_ref().map(|frame|frame.seq), "ended":state.ended})
+        }).collect();
+        entries.sort_by(|a,b| a["session_id"].as_str().cmp(&b["session_id"].as_str()));
+        json!({"sessions":entries})
+    }
+
     pub fn start(&self, argv: Vec<String>, cols: u16, rows: u16) -> Result<Value, String> {
         crate::stream::validate(&argv, cols, rows)?;
         let id = format!(
@@ -228,6 +410,7 @@ impl Sessions {
             self.next_id.fetch_add(1, Ordering::Relaxed)
         );
         let session = Arc::new(Session::new());
+        *session.argv.lock().unwrap() = argv.clone();
         let mut sessions = self.sessions.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
             return Err("MCP stream owner is shutting down".into());
@@ -246,6 +429,7 @@ impl Sessions {
                     rows,
                     &producer.cancelled,
                     |handle| producer.enable_input(handle),
+                    |screen, observation, source_ms| producer.source(screen, observation, source_ms),
                     |update, snapshot, screen| {
                         let baseline = snapshot().ok_or("stream has no current baseline")?;
                         producer.publish(update, baseline, screen)
@@ -298,7 +482,75 @@ impl Sessions {
     ) -> Result<Value, String> {
         validate_input(key, text, click, timeout_ms)?;
         let session = self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| format!("unknown stream {id}"))?;
+        let _foreground = session.foreground.lock().unwrap();
+        session.check_live()?;
+        session.stop_guard()?;
         session.input(id, key, text, click, after_seq, timeout_ms)
+    }
+
+    fn get(&self, id: &str) -> Result<Arc<Session>, String> {
+        self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| format!("unknown stream {id}"))
+    }
+
+    pub fn grid(&self, id: &str) -> Result<Value, String> {
+        let mut value = self.get(id)?.observation()?;
+        value["session_id"] = json!(id);
+        Ok(value)
+    }
+
+    pub fn delta(&self, id: &str, min_delivery_ms: u64, keyframe: bool) -> Result<crate::delta::DeltaResult, String> {
+        let session = self.get(id)?;
+        session.check_live()?;
+        // Source ingestion and delivery both hold state then delta, preserving frame order.
+        let state = session.state.lock().unwrap();
+        let source = state.source.as_ref().ok_or("stream has no source frame")?;
+        let result = session.delta.lock().unwrap().observe(id, &source.screen, session.elapsed_ms(), min_delivery_ms, keyframe)?;
+        Ok(result)
+    }
+
+    pub fn wait(&self, id: &str, contains: &str, timeout_ms: u64) -> Result<Value, String> {
+        self.get(id)?.wait_text(id, contains, timeout_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn act_at(&self, id: &str, row: usize, col: usize, key: Option<&str>, from: Option<[usize;2]>,
+        step_row: Option<usize>, step_col: Option<usize>, timeout_ms: u64) -> Result<Value, String> {
+        let session = self.get(id)?;
+        let _foreground = session.foreground.lock().unwrap();
+        session.check_live()?;
+        session.stop_guard()?;
+        let mut value = crate::act_at::act_at(session.as_ref(), row, col, key, from, step_row, step_col, timeout_ms)?;
+        value["session_id"] = json!(id);
+        Ok(value)
+    }
+
+    pub fn steer(&self, id: &str, target: Option<[usize;2]>, avoid: &[String], safe_hold: bool, timeout_ms: u64, max_stale_ms: u64) -> Result<Value, String> {
+        let session = self.get(id)?;
+        let _foreground = session.foreground.lock().unwrap();
+        session.check_live()?;
+        session.stop_guard()?;
+        let mut value = crate::steer::steer(session.as_ref(), target, avoid, safe_hold, timeout_ms, max_stale_ms, || {
+            session.arm_guard(crate::guard::Options { avoid: avoid.to_vec(), ttl_ms:60000, max_actions:64, max_stale_ms, bounds:None })
+        })?;
+        value["session_id"] = json!(id);
+        Ok(value)
+    }
+
+    pub fn guard(&self, id: &str, options: crate::guard::Options, status: bool, stop: bool) -> Result<Value, String> {
+        if status && stop { return Err("status and stop are mutually exclusive".into()); }
+        let session = self.get(id)?;
+        let mut value = if status {
+            session.guard_receipt.lock().unwrap().clone()
+        } else {
+            let _foreground = session.foreground.lock().unwrap();
+            session.check_live()?;
+            if stop { session.stop_guard()? } else {
+                crate::guard::validate(&options)?;
+                session.arm_guard(options)?
+            }
+        };
+        value["session_id"] = json!(id);
+        Ok(value)
     }
 
     pub fn snapshot_screen(&self, id: &str) -> Result<(crate::screen::Screen, u64), String> {
@@ -353,6 +605,45 @@ mod tests {
                 &crate::screen::Screen::from_ansi_rows(&seq.to_string(), 10, 1),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn full_text_wait_latches_transient_source_frames() {
+        let session = Arc::new(Session::new());
+        let waiter = session.clone();
+        let thread = std::thread::spawn(move || waiter.wait_text("test", "transient", 1000).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while session.state.lock().unwrap().waiters.is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        session.source(&crate::screen::Screen::from_ansi_rows("transient",20,1), &json!({}), 1).unwrap();
+        session.source(&crate::screen::Screen::from_ansi_rows("gone",20,1), &json!({}), 2).unwrap();
+        let result = thread.join().unwrap();
+        assert_eq!(result["matched"],true);
+        assert_eq!(result["source_revision"],1);
+        assert!(session.state.lock().unwrap().waiters.is_empty());
+        assert_eq!(session.wait_text("test","transient",0).unwrap()["timed_out"],true);
+    }
+
+    #[test]
+    fn observations_age_motion_and_discovery_tracks_owned_handles() {
+        let sessions = Sessions::default();
+        let session = Arc::new(Session::new());
+        publish(&session,1);
+        session.source(&crate::screen::Screen::from_ansi_rows("x",10,1),
+            &json!({"chips":[{"velocity_age_ms":10}],"markers":[{"velocity_age_ms":20}]}),30).unwrap();
+        session.state.lock().unwrap().source.as_mut().unwrap().received = Instant::now()-Duration::from_millis(100);
+        sessions.sessions.lock().unwrap().insert("test".into(), session);
+        let observation = sessions.grid("test").unwrap();
+        assert!(observation["chips"][0]["velocity_age_ms"].as_u64().unwrap() >= 110);
+        assert!(observation["source_age_ms"].as_u64().unwrap() >= 100);
+        assert_eq!(observation["source_revision"],1);
+        let list = sessions.list();
+        assert_eq!(list["sessions"][0]["session_id"],"test");
+        assert_eq!(list["sessions"][0]["cols"],10);
+        sessions.stop("test").unwrap();
+        assert_eq!(sessions.list()["sessions"],json!([]));
     }
 
     #[test]

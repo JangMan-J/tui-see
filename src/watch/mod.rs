@@ -9,3 +9,4 @@ pub mod null;
 pub mod presets;
 pub mod replay;
 pub mod score;
+pub mod live;

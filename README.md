@@ -38,15 +38,28 @@ Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio ser
 
 | Tool | When to use it |
 |---|---|
+| `stream_list` | Discover sessions owned by this MCP server. |
 | `stream_start` | Launch a program by passing its executable and arguments as `argv`. Returns a session ID, sequence number, and initial screen. |
 | `stream_read` | Pass the session ID and the last `seq` as `after_seq` to get a change. Omit `after_seq` for the complete current screen. |
 | `stream_input` | Send one named key, literal text, or a cell click to the session. Pass your last `seq` as `after_seq` to receive a compact observation in the same call. |
 | `stream_stop` | Close the session and terminate its program. |
+| `grid` | Read the latest source grid with exact box interiors, active chips, marker IDs, heading, and wall distances. |
+| `wait` | Wait for literal visible text. Checks each incoming terminal frame, including changes between stream deliveries. |
+| `act_at` | Move a visible cursor chip toward a row and column, verifying each arrow step. Optionally send a final key at verified arrival. |
+| `steer` | Guide a moving chip toward a target along unblocked axes. Use `safe_hold` to arm the guard when it arrives. |
+| `guard` | Arm, inspect, or stop a bounded background reflex that turns away from walls and specified glyphs. |
+| `delta` | Request a cropped visual change with numbered shapes, cell coordinates, and motion since the previous image observation. |
 | `inspect_screen` | Pass `session_id` to inspect a live grid, or `image_path`, `cols`, and `rows` for a screenshot. Returns numbered shapes, lettered zones, and cell bounds. Request `image: true` for the matching overlay. |
 
 For example, use `inspect_screen` with the session ID to locate a highlighted row. Save the returned `seq`, then call `stream_input` with that ID, `after_seq`, and `"key": "Down"`. Compare the returned update with the previous screen. Object numbers refer to a single inspection. For a mouse-aware program, use a shape’s center as `"click": {"row": 3, "col": 12}`. Cell coordinates start at zero.
 
 A successful input receipt means Tuisee dispatched the action once. The next visual change may also include animation or other background activity. If the input call times out waiting for a visible change, continue with `stream_read` to observe later output.
+
+### Mechanical movement
+
+Use the `session_id` returned by `stream_start` for each operation. Choose `act_at` for a cursor that moves one step per key. For example, an agent can request arrival at row 4, column 8, with an optional Enter at the destination. The control loop checks intermediate cells and reports the reason if movement stalls, diverges, or becomes ambiguous.
+
+Use `steer` for a marker that continues moving after a keypress. The optional guard uses the marker’s observed or retained heading to check the next cell and nearby wall. It tries an unobstructed perpendicular turn and logs actions. The surrounding detected box supplies the default boundary. Optional inclusive `bounds` in the order top, left, bottom, right can narrow the permitted area. TTL, action limits and explicit stop bound the worker’s lifetime.
 
 ## Inspect a screenshot
 
@@ -59,7 +72,7 @@ Each object has a zone letter, inclusive zero-based row and column bounds, and a
 
 ## Work with saved frames
 
-Use `frames --from-jsonl` to convert saved viewport rows, `run` to replay a recording, and `gauntlet` to compare combinations of analysis stages. See each command’s `--help` for its input and output options.
+Use `frames --record --out frames.ndjson -- ./my-tui` to record a program, `watch -- ./my-tui` to run the live entrant engine, `frames --from-jsonl` to convert saved viewport rows, `run` to replay a recording, and `gauntlet` to compare combinations of analysis stages. See each command’s `--help` for its input and output options.
 
 ## Stream a terminal through tui-test
 

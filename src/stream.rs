@@ -26,6 +26,7 @@ pub fn run(
         rows,
         cancelled,
         |_| Ok(()),
+        |_, _, _| Ok(()),
         |event, snapshot, _screen| emit(event, snapshot),
     )
 }
@@ -36,6 +37,7 @@ pub(crate) fn run_with_input(
     rows: u16,
     cancelled: &AtomicBool,
     on_ready: impl FnOnce(crate::tui_test::InputHandle) -> Result<(), String>,
+    mut on_source: impl FnMut(&crate::screen::Screen, &Value, u64) -> Result<(), String>,
     mut emit: impl FnMut(
         Value,
         &dyn Fn() -> Option<Value>,
@@ -55,6 +57,8 @@ pub(crate) fn run_with_input(
         |screen, source_ms| {
             if let Some(screen) = screen {
                 tracker.ingest(screen, source_ms);
+                let (screen, observation) = tracker.latest_observation().expect("ingested a source frame");
+                on_source(screen, observation, source_ms)?;
             }
             if let Some(event) = tracker.flush(now_ms()) {
                 emit(

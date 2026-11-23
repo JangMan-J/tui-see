@@ -1,6 +1,6 @@
 # Tuisee replay engine entrant specification
 
-Protocol version 2. Status: specification v4.2, 2026-10-12 13:00 (v4.1 plus the §9 coverage note on replaced changes; this is what `tuisee gauntlet` implements). Supersedes v3 and protocol version 1. The `run` and `gauntlet` commands use this interface for saved recordings. The live `stream` command uses the Rust frame tracker directly.
+Protocol version 2. Status: specification v4.2, 2026-10-12 13:00 (v4.1 plus the §9 coverage note on replaced changes; this is what `tuisee gauntlet` implements). Supersedes v3 and protocol version 1. The `watch` command uses this interface for live programs. The `run` and `gauntlet` commands use it for saved recordings. The live `stream` command uses the Rust frame tracker directly.
 
 Changes from v3, after reviews 004 to 006:
 - Delivery rate floor: `limits.min_delivery_ms` (default 200); an early `deliver` is deferred, not a violation (sections 3.3, 5, 6.3, 9).

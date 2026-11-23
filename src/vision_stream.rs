@@ -171,6 +171,11 @@ impl Tracker {
         Some(event)
     }
 
+    /// Exact cells and tracked marker identities from the most recent source event.
+    pub fn latest_observation(&self) -> Option<(&Screen, &Value)> {
+        self.window.as_ref().map(|window| (&window.last_screen, &window.last_obs))
+    }
+
     /// Earliest delivery time for pending state, in the delivery clock.
     /// Zero means the initial keyframe can be delivered immediately.
     pub fn deadline_ms(&self) -> Option<u64> {

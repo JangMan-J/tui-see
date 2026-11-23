@@ -45,7 +45,7 @@ fn config_flag_is_distinct_from_server_command_and_other_operations() {
 
 #[test]
 fn removed_backend_commands_are_not_accepted() {
-    for command in ["panes", "grid", "delta", "input", "wait", "watch", "steer", "guard", "act-at"] {
+    for command in ["panes", "grid", "delta", "input", "wait", "steer", "guard", "act-at"] {
         let output = tuisee().arg(command).output().unwrap();
         assert!(!output.status.success(), "accepted removed command {command}");
         assert!(output.stdout.is_empty());
@@ -55,5 +55,5 @@ fn removed_backend_commands_are_not_accepted() {
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(help.contains("--from-jsonl"));
     assert!(!help.contains("zellij"));
-    assert!(!help.contains("--record"));
+    assert!(help.contains("--record"));
 }

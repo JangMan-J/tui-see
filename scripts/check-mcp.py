@@ -17,7 +17,8 @@ import threading
 import time
 
 
-TOOLS = {"inspect_screen", "stream_start", "stream_read", "stream_input", "stream_stop"}
+TOOLS = {"inspect_screen", "stream_start", "stream_read", "stream_input", "stream_stop",
+         "stream_list", "grid", "delta", "wait", "act_at", "steer", "guard"}
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -144,6 +145,10 @@ while True:
     session_id = first["session_id"]
     screen = apply_update(first["update"])
     try:
+        listed = call("stream_list")["sessions"]
+        owned = next(item for item in listed if item["session_id"] == session_id)
+        assert owned["argv"] == [sys.executable, "-c", target], owned
+        assert (owned["cols"], owned["rows"]) == (120, 8) and not owned["ended"], owned
         assert first["update"]["type"] == "keyframe", first
         for _ in range(6):
             if "READY" in screen_text(screen):
@@ -189,8 +194,16 @@ while True:
         assert received_bytes() == arrow * 2 + b"hi"
         prior = received_bytes()
         send_input(click={"row": 2, "col": 3})
+        for _ in range(3):
+            if b"\x1b[<0;4;3m" in received_bytes()[len(prior):]:
+                break
+            # Press and release may be observed in separate frames; read the
+            # pending release without dispatching the click a second time.
+            result = call("stream_read", session_id=session_id, after_seq=screen["seq"], timeout_ms=2000)
+            assert result["update"], result
+            screen = apply_update(result["update"], screen)
         clicked = received_bytes()[len(prior):]
-        assert b"\x1b[<0;4;3M" in clicked, clicked
+        assert clicked == b"\x1b[<0;4;3M\x1b[<0;4;3m", clicked
         assert received_bytes().startswith(prior)
 
         # Late readers recover a numbered baseline; duplicate reads do not replay
@@ -223,6 +236,7 @@ while True:
         assert received_bytes() == prior + b"~z", received_bytes()
     finally:
         assert call("stream_stop", session_id=session_id)["stopped"]
+    assert all(item["session_id"] != session_id for item in call("stream_list")["sessions"])
     result = client.request("tools/call", {"name": "stream_input", "arguments": {"session_id": session_id, "key": "Right"}})
     assert result.get("isError"), result
 
@@ -237,10 +251,154 @@ def check_vision(result):
     return len(data["objects"]), (width, height)
 
 
+def check_game(client, executable):
+    """Exercise the actual TuiGames Mines selection through the owned MCP session."""
+    def call(name, **arguments):
+        return call_tool(client, name, **arguments)["structuredContent"]
+
+    first = call("stream_start", argv=[executable], cols=100, rows=30)
+    session_id = first["session_id"]
+    before = apply_update(first["update"])
+    try:
+        for _ in range(5):
+            read = call("stream_read", session_id=session_id, after_seq=before["seq"], timeout_ms=400)
+            if read["update"]:
+                before = apply_update(read["update"], before)
+            elif "Mines" in screen_text(before) or "MINES" in screen_text(before):
+                break
+        inspected = call_tool(client, "inspect_screen", session_id=session_id, image=True)
+        assert inspected["structuredContent"]["objects"], inspected
+        assert inspected["structuredContent"]["seq"] == before["seq"], inspected
+        png_size(inspected)
+        right = call("stream_input", session_id=session_id, after_seq=before["seq"], key="Right", timeout_ms=2000)
+        assert right["update"], right
+        moved = apply_update(right["update"], before)
+        changed = [i for i, (old, new) in enumerate(zip(before["cells"], moved["cells"])) if old != new]
+        assert changed, "Mines Right had no visible effect"
+        left = call("stream_input", session_id=session_id, after_seq=moved["seq"], key="Left", timeout_ms=2000)
+        assert left["update"], left
+        restored = apply_update(left["update"], moved)
+        assert all(restored["cells"][i] == before["cells"][i] for i in changed), changed
+        # Mines spaces its cells two terminal columns apart. Navigation must
+        # follow observed positions instead of assuming one arrow == one cell.
+        arrival = call("act_at", session_id=session_id, row=4, col=3,
+                       from_row=4, from_col=1, step_col=2, timeout_ms=3000)
+        assert arrival["stage"] == "arrived" and arrival["verified_arrival"] == [4, 3], arrival
+        assert arrival["steps"] == [{"key": "Right", "from": [4, 1], "at": [4, 3]}], arrival
+        returned = call("act_at", session_id=session_id, row=4, col=1,
+                        from_row=4, from_col=3, step_col=2, timeout_ms=3000)
+        assert returned["stage"] == "arrived" and returned["verified_arrival"] == [4, 1], returned
+    finally:
+        assert call("stream_stop", session_id=session_id)["stopped"]
+
+
+def check_controls(client):
+    def call(name, **arguments):
+        return call_tool(client, name, **arguments)["structuredContent"]
+
+    def start(*arguments):
+        first = call("stream_start", argv=[sys.executable, str(ROOT / "tests/fixtures/owned_session.py"), *arguments], cols=40, rows=12)
+        session = first["session_id"]
+        ready = call("wait", session_id=session, contains="READY commits:0", timeout_ms=2000)
+        assert ready["matched"] and not ready["timed_out"], ready
+        return session
+
+    session = start()
+    try:
+        exact = call("grid", session_id=session)
+        assert (exact["rows"], exact["cols"]) == (12, 40), exact
+        assert any(box["rect"] == [0, 0, 6, 14] for box in exact["boxes"]), exact
+        assert len(exact["chips"]) == 1 and exact["chips"][0]["rect"] == [3, 3, 3, 3], exact
+        assert exact["chips"][0]["glyph"] == "X" and exact["chips"][0]["bg"] != [0, 0, 0], exact
+        assert exact["source_revision"] > 0 and exact["source_age_ms"] >= 0, exact
+        literal = call("wait", session_id=session, contains="commits:[0-9]", timeout_ms=60)
+        assert not literal["matched"] and literal["timed_out"], literal
+        arrived = call("act_at", session_id=session, row=3, col=5, key="Enter", timeout_ms=3000)
+        assert arrived["stage"] == "backend-dispatched" and arrived["verified_arrival"] == [3, 5], arrived
+        assert [step["key"] for step in arrived["steps"]] == ["Right", "Right"], arrived
+        assert call("wait", session_id=session, contains="commits:1", timeout_ms=2000)["matched"]
+        refusal = client.request("tools/call", {"name": "act_at", "arguments": {
+            "session_id": session, "row": 0, "col": 5, "key": "Enter", "timeout_ms": 3000}})
+        assert refusal.get("isError"), refusal
+        refused = refusal["structuredContent"]
+        assert refused["stage"] == "refused" and refused["reason"] == "clamped", refused
+        assert refused["key_fired"] is False, refused
+        moved = call("steer", session_id=session, row=3, col=3, timeout_ms=3000)
+        assert moved["stage"] == "arrived" and moved["at"] == [3, 3], moved
+        # The failed navigation must not have fired its optional commit key.
+        assert call("wait", session_id=session, contains="commits:1", timeout_ms=2000)["matched"]
+        assert not call("wait", session_id=session, contains="commits:2", timeout_ms=60)["matched"]
+
+        full = call_tool(client, "delta", session_id=session, keyframe=True, image=True)
+        full_data = full["structuredContent"]
+        assert full_data["keyframe"] and full_data["crop_rect"] == [0, 0, 11, 39], full_data
+        full_size = png_size(full)
+        call("stream_input", session_id=session, key="Right", timeout_ms=2000)
+        crop = call_tool(client, "delta", session_id=session, min_delivery_ms=0, image=True)
+        data = crop["structuredContent"]
+        assert data["kind"] == "delta" and data["delivered"] and not data["keyframe"], data
+        top, left, bottom, right = data["crop_rect"]
+        assert top <= 3 <= bottom and left <= 3 < 4 <= right, data
+        size = png_size(crop)
+        assert size[0] < full_size[0] and size[1] < full_size[1], (size, full_size, data)
+        quiet = call_tool(client, "delta", session_id=session, min_delivery_ms=0)
+        assert quiet["structuredContent"]["kind"] == "no_change", quiet
+        assert not any(item["type"] == "image" for item in quiet["content"]), quiet
+        text_keyframe = call_tool(client, "delta", session_id=session, keyframe=True)
+        assert text_keyframe["structuredContent"]["keyframe"], text_keyframe
+        assert not any(item["type"] == "image" for item in text_keyframe["content"]), text_keyframe
+
+        held = call("steer", session_id=session, row=3, col=4, safe_hold=True, timeout_ms=2000)
+        assert held["stage"] == "arrived" and held["guard_armed"], held
+        status = call("guard", session_id=session, status=True)
+        assert status["status"] == "armed", status
+        stopped = call("guard", session_id=session, stop=True)
+        assert stopped["status"] == "stopped" and stopped["stop_reason"] == "disarmed", stopped
+
+        armed = call("guard", session_id=session, ttl_ms=150, max_actions=4)
+        assert armed["stage"] == "armed", armed
+        time.sleep(0.3)
+        expired = call("guard", session_id=session, status=True)
+        assert expired["status"] == "stopped" and expired["stop_reason"] == "ttl_expired", expired
+        call("guard", session_id=session, ttl_ms=30000, max_actions=4)
+    finally:
+        assert call("stream_stop", session_id=session)["stopped"]
+    missing = client.request("tools/call", {"name": "guard", "arguments": {"session_id": session, "status": True}})
+    assert missing.get("isError"), missing
+
+    # A guard must keep observing and turning after its arming call returned.
+    automatic = start("--automatic")
+    try:
+        armed = call("guard", session_id=automatic, ttl_ms=4000, max_actions=1)
+        assert armed["stage"] == "armed", armed
+        time.sleep(2.7)
+        status = call("guard", session_id=automatic, status=True)
+        assert status["status"] == "stopped" and status["stop_reason"] == "max_actions", status
+        assert status["actions_taken"] == 1 and status["steps"][0]["key"] == "Up", status
+        assert call("wait", session_id=automatic, contains="turns:1", timeout_ms=2000)["matched"]
+    finally:
+        assert call("stream_stop", session_id=automatic)["stopped"]
+
+    bounded = start("--automatic")
+    try:
+        armed = call("guard", session_id=bounded, ttl_ms=4000, max_actions=1, bounds=[1, 1, 5, 7])
+        assert armed["stage"] == "armed" and armed["bounds"] == [1, 1, 5, 7], armed
+        time.sleep(1.5)
+        status = call("guard", session_id=bounded, status=True)
+        assert status["status"] == "stopped" and status["stop_reason"] == "max_actions", status
+        assert status["actions_taken"] == 1, status
+        step = status["steps"][0]
+        assert step["key"] == "Up" and step["reason"] == "region_guard" and step["from"] == [3, 7], status
+        assert call("wait", session_id=bounded, contains="turns:1", timeout_ms=2000)["matched"]
+    finally:
+        assert call("stream_stop", session_id=bounded)["stopped"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", default=str(ROOT / "target/release/tuisee"))
     parser.add_argument("--timeout", type=float, default=15, help="seconds per request (default: 15)")
+    parser.add_argument("--mines", default=shutil.which("mines"), help="TuiGames Mines executable (detected on PATH by default)")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
@@ -281,6 +439,10 @@ def main():
             assert {"session_id", "image_path", "cols", "rows"} <= set(look_schema["properties"]), look_schema
             assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
             check_stream(client)
+            check_controls(client)
+            if args.mines:
+                check_game(client, args.mines)
+            assert call_tool(client, "stream_list")["structuredContent"]["sessions"] == []
             arguments = {"image_path": str(fixture), "cols": 100, "rows": 30, "image": True}
             looked = client.request("tools/call", {"name": "inspect_screen", "arguments": arguments})
             objects, size = check_vision(looked)
@@ -311,8 +473,9 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, live numbered shapes, inspect_screen + compatibility aliases; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, act_at/steer/guard, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
+    print(f"PASS real TuiGames Mines: {args.mines}" if args.mines else "SKIP real TuiGames Mines: executable absent (supply --mines)")
 
 
 if __name__ == "__main__":
