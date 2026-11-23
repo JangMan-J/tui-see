@@ -23,17 +23,17 @@ impl Drop for Scratch {
 }
 
 #[test]
-fn converts_saved_subscribe_events_with_explicit_spacing() {
+fn converts_saved_viewport_events_with_explicit_spacing() {
     let scratch = Scratch::new();
-    let input = scratch.0.join("subscribe.jsonl");
+    let input = scratch.0.join("viewport.jsonl");
     let output = scratch.0.join("frames.ndjson");
     std::fs::write(&input, concat!(
         "{\"event\":\"connected\"}\n\n",
-        "{\"event\":\"pane_update\",\"viewport\":[\"ABC\",\"DEF\"]}\n",
-        "{\"event\":\"pane_update\",\"viewport\":[\"XYZ\",\"DEF\"]}\n"
+        "{\"event\":\"frame\",\"viewport\":[\"ABC\",\"DEF\"]}\n",
+        "[\"XYZ\",\"DEF\"]\n"
     )).unwrap();
     let result = Command::new(env!("CARGO_BIN_EXE_tuisee"))
-        .args(["frames", "--from-zellij-jsonl"]).arg(&input)
+        .args(["frames", "--from-jsonl"]).arg(&input)
         .args(["--cols", "3", "--dt-ms", "125", "--name", "saved", "--out"]).arg(&output)
         .output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -52,17 +52,30 @@ fn converts_saved_subscribe_events_with_explicit_spacing() {
 }
 
 #[test]
-fn conversion_rejects_conflicting_sources_and_invalid_dimensions_before_writing() {
+fn conversion_rejects_invalid_dimensions_and_spacing_before_writing() {
     let scratch = Scratch::new();
-    let input = scratch.0.join("subscribe.jsonl");
+    let input = scratch.0.join("viewport.jsonl");
     let output = scratch.0.join("frames.ndjson");
-    std::fs::write(&input, "{\"event\":\"pane_update\",\"viewport\":[\"x\"]}\n").unwrap();
-    for extra in [vec!["--record", "--", "true"], vec!["--rows", "0"], vec!["--dt-ms", "0"], vec!["--dt-ms", "18446744073709551615"]] {
+    std::fs::write(&input, "{\"event\":\"frame\",\"viewport\":[\"x\"]}\n").unwrap();
+    for extra in [vec!["--rows", "0"], vec!["--dt-ms", "0"], vec!["--dt-ms", "18446744073709551615"]] {
         let result = Command::new(env!("CARGO_BIN_EXE_tuisee"))
-            .args(["frames", "--from-zellij-jsonl"]).arg(&input)
+            .args(["frames", "--from-jsonl"]).arg(&input)
             .args(["--cols", "1", "--out"]).arg(&output).args(&extra)
             .output().unwrap();
         assert!(!result.status.success(), "accepted {extra:?}");
         assert!(!output.exists(), "wrote output for invalid {extra:?}");
+    }
+}
+
+#[test]
+fn conversion_rejects_malformed_viewport_rows() {
+    let scratch = Scratch::new();
+    let input = scratch.0.join("viewport.jsonl");
+    for data in ["{\"viewport\":42}", "{\"viewport\":[1]}", "[]"] {
+        std::fs::write(&input, data).unwrap();
+        let mut output = Vec::new();
+        let options = tuisee::frames::Convert { cols: 3, rows: None, dt_ns: 1, name: "test", note: "" };
+        assert!(tuisee::frames::convert_jsonl(&input, &mut output, &options).is_err());
+        assert!(output.is_empty());
     }
 }

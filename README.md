@@ -1,14 +1,10 @@
 # Tuisee (`tuisee`)
 
-Tuisee streams a program’s terminal changes through Microsoft `tui-test`. It also reads a Zellij pane or a terminal screenshot and returns numbered objects: boxes, colour bands, buttons, rules, and text. Each object has a zone letter and cell coordinates. An optional overlay image carries the same numbers. Detection uses terminal cells, colours, geometry, and changes over time, without rules for particular applications or prompts.
-
-The live harness also sends explicit input and waits for visible text.
-See [LIVE-HARNESS.md](LIVE-HARNESS.md) for the agent loop, build steps, and owned fzf demonstration.
-The input receipt confirms dispatch only, never the intended effect.
+Tuisee gives an agent a changing terminal screen as positioned text, styles, and motion. Microsoft `tui-test` captures the program’s terminal output. Tuisee interprets that output in Rust and sends a baseline followed by compact updates. It can also locate and number shapes in a terminal screenshot.
 
 ## Build and install
 
-Requires Rust, Linux, fontconfig and a monospace font. The stream command requires Microsoft `tui-test`. Capturing existing Zellij panes requires Zellij with `list-panes --json`, targeted `dump-screen`, and `subscribe` support, plus Coreutils `timeout`. Screenshot input works without a running Zellij session.
+Building requires Rust on Linux. Live streaming uses Microsoft `tui-test`. Screenshot analysis uses fontconfig and a monospace font.
 
 ```sh
 cargo build --release --locked
@@ -38,77 +34,27 @@ It emits JSON with this shape (the command path comes from your installation):
 }
 ```
 
-Add the entry to your MCP client's configuration. `tuisee mcp` starts the stdio server; `--mcp` only prints configuration. Restart an existing server process after updating the binary. Tool names are listed below; the older `tui_`-prefixed names also remain callable.
+Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio server.
 
-| Tool | What it does |
+| Tool | When to use it |
 |---|---|
-| `stream_start` | Starts a program in a private tui-test terminal and returns its first keyframe and session ID |
-| `stream_read` | Reads the next update after a sequence number, or a fresh keyframe when the reader needs to catch up |
-| `stream_stop` | Stops the owned program and closes its capture session |
-| `panes` | Lists visible Zellij terminal and plugin panes, dimensions, title, tab, focus, and the calling pane |
-| `look` | Returns numbered objects and JSON in `structuredContent`, with an optional overlay image |
-| `delta` | Returns cropped image changes, keyframes, and motion between observations |
-| `grid` | Reads exact box interiors, cursor, chips, and persistent per-pane markers |
-| `input` | Sends one key or literal text to an explicit pane and reports dispatch |
-| `wait` | Waits for literal visible text within a bounded deadline |
-| `act_at` | Moves a live cursor chip to absolute row/col using one arrow per verified step |
-| `steer` | Opt-in bounded axis steering toward explicit row/col with logged wall/avoid guards |
-| `guard` | Arms, inspects, or stops a persistent opt-in wall/avoid reflex |
+| `stream_start` | Launch a program by passing its executable and arguments as `argv`. Returns a session ID, sequence number, and initial screen. |
+| `stream_read` | Pass the session ID and the last `seq` as `after_seq` to get a change. Omit `after_seq` for the complete current screen. |
+| `stream_stop` | Close the session and terminate its program. |
+| `look` | Inspect a saved terminal screenshot. Supply `image_path`, `cols`, and `rows`. Request `image: true` for a numbered overlay. |
 
-`look` arguments:
-- `pane`: a pane id, for example `terminal_3` or `3`.
-- Instead of `pane`: `image_path` (PNG or JPEG terminal screenshot) with `cols` and `rows`. Window chrome and padding around the terminal are found automatically.
-- `viewport`: screenshots only. The terminal area inside the image as `x,y,w,h` pixels, when detection gets it wrong.
-- `session`: the Zellij session. Default: the current one.
-- `image`: whether to return the overlay. Default `false`; use `true` for an image.
-- `zones`: the zone grid as rows × cols. Default `3x4`, letters A–L.
-- `max_objects`: the most objects to list. Default 150.
-
-The observation and wait tools are read-only. The input tool can change the target app.
-
-## Output
-
-```text
-pane terminal_1 · session work · "lazygit"
-100x30 cells · cursor r12 c4 · snapshot 3f9a1c2e · zones A-L (3x4, row-major) · 45 objects
-overlay /run/user/1000/tuisee/3f9a1c2e.png
-#23  box   G  r9-15    c52-85  "Confirm"  in #8
-#31  chip  G  r13      c60-64  "Yes"  in #23
-#32  chip  G  r13      c72-75  "No"  in #23
-```
-
-For a screenshot, the first line also reports the grid it used, for example `viewport x39 y62 1000x630 px, cell 10x21 px (detected)`.
-
-Rows `r` and columns `c` are 0-based and inclusive. `in #23` names the smallest box or band that contains the object. JSON adds each object's centre cell, its position inside the container (0.0–1.0), its colour, and the cells of a label folded into a button.
-
-Kinds describe shape, not purpose:
-
-| Kind | Shape |
-|---|---|
-| `box` | Closed frame of box-drawing characters; its text is the title in the top border |
-| `bar` | Colour band spanning at least 90 % of the width |
-| `row` | One-row colour band wider than 12 cells, such as a highlighted list item |
-| `chip` | One-row colour band of at most 12 cells, such as a coloured button |
-| `block` | Multi-row colour area |
-| `rule` | Line characters outside every box |
-| `text` | Characters joined across single blank cells, split where the background colour changes |
-| `glyph` | One character |
-
-A band that holds exactly one text run absorbs it, so `chip "Yes"` is one object.
-
-## Command line
+## Inspect a screenshot
 
 ```sh
-tuisee panes
-tuisee look --pane terminal_3
-tuisee look --pane 3 --json --out /tmp/screen.png
 tuisee look --image shot.png --cols 120 --rows 40
 tuisee look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
-tuisee delta --pane terminal_3 --overlay --json
-tuisee frames --from-zellij-jsonl capture.jsonl --cols 100 --dt-ms 200 --out frames.ndjson
 ```
 
-`frames --record` records a fixture in an isolated Zellij session. `watch`, `run`, and `gauntlet` provide live observation, saved-frame replay, and comparisons of entrant combinations. Use each command's `--help` for its options.
+Each object has a zone letter, inclusive zero-based row and column bounds, and a containing object where applicable. The optional overlay uses the same numbers as the object list. Screenshot analysis reports geometry. Read a live stream for text.
+
+## Work with saved frames
+
+Use `frames --from-jsonl` to convert saved viewport rows, `run` to replay a recording, and `gauntlet` to compare combinations of analysis stages. See each command’s `--help` for its input and output options.
 
 ## Stream a terminal through tui-test
 
@@ -126,7 +72,6 @@ For programs paced by a clock supported by libfaketime, you can slow the program
 
 ## How it works
 
-- **Pane input:** `zellij action dump-screen --ansi` gives styled rows, and `vt100` turns them into cells. Each cell's features come straight from its character and colours. A box-drawing character has arms toward the cell edges. A changed background is a fill. Any visible character is ink.
 - **Finding the grid in a screenshot:** the cell size and position come from the pixels.
   - Edges are split by run length. Short runs are glyph edges; long runs are fill sides, band edges, box lines, and window chrome.
   - Cell boundaries are the comb `phase + k * pitch` that crosses the fewest glyph edges and the most long edges. Glyphs rarely touch a cell boundary; fills and bands end exactly on one. Pitch ranges over 55–100 % of the image size divided by cols or rows, so fractional cell sizes work.
@@ -151,7 +96,7 @@ cargo test
 python3 scripts/check-mcp.py target/release/tuisee
 ```
 
-Live tests create and clean up private Zellij sessions. Plugin capture uses Zellij's bundled About plugin. The two Microsoft `tui-test` screenshot fixtures and the tests that read them are included in `tests/data/`; running those regression tests does not require installing `tui-test`.
+The MCP check launches a private terminal to verify stream updates and cleanup. The screenshot regression tests use saved images in `tests/data/`.
 
 - **Box-character table:** checked against Unicode character names.
 - **Synthetic screen:** the full object list is written by hand from the screen's design.
@@ -164,7 +109,6 @@ Each grid-finding step was removed once to confirm a test fails without it: the 
 
 The fixture and nano rows are in `tests/data/`.
 
-Measured on 2026-10-10 against the Python prototype in `.scratch/overlay/`: the pixel path reproduced its 45 objects on the fixture screenshot exactly. A look at a 212×55 pane takes about 100 ms after the first call.
 
 Measured on 2026-10-12 with tui-test 0.1.0 screenshots (framed, padded): the fixture gave all 45 objects at zoom 1, 1.5 and 2, and on a light canvas. nano gave 63 of 64 objects; the other difference is nano's block cursor, which tui-test draws and the earlier capture did not. A screenshot look takes 140–380 ms.
 
@@ -173,7 +117,5 @@ Measured on 2026-10-12 with tui-test 0.1.0 screenshots (framed, padded): the fix
 - **Screenshot geometry:** cols × rows must be known, and the terminal must cover at least 55 % of the image width and height. Whole-cell placement is centred on the terminal body, so a terminal far off-centre in a much larger uniform area can land a whole cell off. Check the reported viewport, or pass `viewport`.
 - **No OCR:** a screenshot gives shapes only, with no text.
 - **Compression:** JPEG artifacts add false objects. A quality-60 copy of the fixture gave 54 objects instead of 45.
-- **Lossy dump:** Zellij's dump drops styled blank cells without an explicit background, such as an inverse-only empty highlight, and zero-width characters.
 - **Missing glyphs:** emoji and other glyphs missing from the installed fonts render as hollow boxes in the overlay. The text list keeps the real characters.
 - **Kinds are geometric:** focus, selection, checkboxes, and clickability are not recognized.
-- **Input targeting:** input uses an explicit pane and one key or literal text. Object numbers are not input targets.

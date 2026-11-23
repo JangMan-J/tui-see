@@ -1,4 +1,4 @@
-//! `look`: read a pane or a screenshot, return numbered objects as text and JSON, and the overlay image.
+//! `look`: read a screenshot, return numbered objects as text and JSON, and the overlay image.
 
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -12,10 +12,8 @@ use crate::grid;
 use crate::render::{self, Fonts};
 use crate::screen::Screen;
 use crate::shapes::{self, Obj, Zones};
-use crate::zellij;
 
 pub enum Source {
-    Pane { session: Option<String>, pane: String },
     /// `viewport`: `x,y,w,h` in pixels; detected when absent.
     Image { path: PathBuf, cols: usize, rows: usize, viewport: Option<String> },
 }
@@ -84,25 +82,8 @@ fn prune(dir: &Path, keep: usize) {
 
 pub fn look(opts: &Options) -> Result<Look, String> {
     let fonts = fonts()?;
-    let mut viewport = None;
+    let viewport;
     let (source_line, cols, rows, objs, screen_img, cursor, hash) = match &opts.source {
-        Source::Pane { session, pane } => {
-            let p = zellij::find_pane(session.as_deref(), pane)?;
-            let pane_id = p.id;
-            if p.cols == 0 || p.rows == 0 {
-                return Err(format!("pane {pane_id} has no visible content area (it may be hidden or suppressed)"));
-            }
-            let dump = zellij::dump(session.as_deref(), &pane_id)?;
-            let mut screen = Screen::from_ansi_rows(&dump, p.cols, p.rows);
-            screen.cursor = p.cursor;
-            let objs = screen_objects(&screen, &Zones::new(opts.zones.0, opts.zones.1, p.rows, p.cols));
-            let mut h = DefaultHasher::new();
-            dump.hash(&mut h);
-            let session_name = session.clone().or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok()).unwrap_or_default();
-            let me = if p.is_self { " (this agent's own pane)" } else { "" };
-            let line = format!("pane {pane_id}{me} · session {session_name} · \"{}\"", p.title);
-            (line, p.cols, p.rows, objs, render::render_screen(&screen, fonts), screen.cursor, h.finish())
-        }
         Source::Image { path, cols, rows, viewport: given } => {
             let img = image::open(path).map_err(|e| format!("cannot read image {}: {e}", path.display()))?.to_rgb8();
             let v = match given {

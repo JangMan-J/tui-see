@@ -16,7 +16,7 @@ import threading
 import time
 
 
-TOOLS = {"act_at", "delta", "grid", "guard", "input", "look", "panes", "steer", "wait", "stream_start", "stream_read", "stream_stop"}
+TOOLS = {"look", "stream_start", "stream_read", "stream_stop"}
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -152,6 +152,9 @@ def main():
             names = {tool["name"] for tool in listing["tools"]}
             assert names == TOOLS and len(listing["tools"]) == len(TOOLS), sorted(names)
             assert not listing.get("nextCursor"), "unexpected tools pagination"
+            look_schema = next(tool["inputSchema"] for tool in listing["tools"] if tool["name"] == "look")
+            assert {"image_path", "cols", "rows"} <= set(look_schema["required"]), look_schema
+            assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
             check_stream(client)
             arguments = {"image_path": str(fixture), "cols": 100, "rows": 30, "image": True}
             looked = client.request("tools/call", {"name": "look", "arguments": arguments})

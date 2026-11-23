@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::json;
 
-use tuisee::delta::{delta_state_path, ingest_from_eye, step_screen_delta};
+use tuisee::eye::SubWindowTracker;
 use tuisee::frames;
 use tuisee::screen::Screen;
 use tuisee::watch::combo;
@@ -80,63 +80,18 @@ fn builtin_preset_slots_and_engine_subwindow_velocity_bounce() {
 }
 
 #[test]
-fn eye_ingest_captures_intermediate_bounce_between_5hz_delta_polls() {
-    let session = format!("integ-eye-delta-{}", std::process::id());
-    let pane = "terminal_77";
-    let _ = std::fs::remove_file(delta_state_path(&session, pane).unwrap());
-
+fn intermediate_bounce_is_retained_when_final_position_matches_baseline() {
     let a = make_arena_frame(0, 0, 79, '|', true).screen;
     let b = make_arena_frame(1, 70, 80, '|', false).screen;
     let c = make_arena_frame(2, 200, 79, '|', false).screen;
-
-    // 5 Hz poll #1 at t=0ms
-    let r1 = step_screen_delta(&session, pane, &a, 0, 200, false).unwrap();
-    assert_eq!(r1.kind, "keyframe");
-
-    // Intermediate frame B at t=70ms observed via `ingest_from_eye` (returns to col 79 at C!)
-    ingest_from_eye(&session, pane, &b, 70).unwrap();
-
-    // 5 Hz poll #2 at t=200ms: even though A and C both have 'r' at col 79, B's bounce to 80 is captured!
-    let r2 = step_screen_delta(&session, pane, &c, 200, 200, false).unwrap();
-    assert_eq!(r2.kind, "delta");
-    assert!(r2.delivered);
-    assert!(!r2.png.is_empty());
-    assert!(r2.png.len() < r1.png.len() / 2);
-    assert_eq!(r2.json["subframe_motion"]["peak_displacement"], json!([0, 1]));
-    assert_eq!(r2.json["subframe_motion"]["direction_reversals"], json!(1));
-    assert_eq!(r2.json["subframe_motion"]["bounced"], json!(true));
-    let vcs = r2.json["velocity_changes"].as_array().unwrap();
-    assert_eq!(vcs.len(), 2);
-    assert_eq!(vcs[0]["to_velocity"], json!([0, 1]));
-    assert_eq!(vcs[1]["to_velocity"], json!([0, -1]));
-    assert_eq!(vcs[1]["reversal"], json!(true));
-
-    let _ = std::fs::remove_file(delta_state_path(&session, pane).unwrap());
-}
-
-#[test]
-fn markers_blob_only_when_a_marker_is_tracked() {
-    use tuisee::delta::step_screen_delta_with;
-    // Arena with a moving marker: markers are reported alongside the velocity output.
-    let session = format!("integ-slim-arena-{}", std::process::id());
-    let pane = "terminal_78";
-    let _ = std::fs::remove_file(delta_state_path(&session, pane).unwrap());
-    let a = make_arena_frame(0, 0, 79, '|', true).screen;
-    let b = make_arena_frame(1, 70, 80, '|', false).screen;
-    let c = make_arena_frame(2, 200, 79, '|', false).screen;
-    step_screen_delta_with(&session, pane, &a, 0, 200, false, false).unwrap();
-    ingest_from_eye(&session, pane, &b, 70).unwrap();
-    let r = step_screen_delta_with(&session, pane, &c, 200, 200, false, false).unwrap();
-    assert!(r.path.is_none(), "no artifact file without overlay");
-    assert!(!r.json["subframe_motion"]["velocity"].as_array().unwrap().is_empty());
-    assert!(r.json["subframe_motion"]["markers"].as_array().is_some_and(|m| !m.is_empty()));
-
-    // Ordinary text pane: nothing moves, so no markers blob (only the summary fields).
-    let session = format!("integ-slim-text-{}", std::process::id());
-    let _ = std::fs::remove_file(delta_state_path(&session, pane).unwrap());
-    let rows = |t: &str| Screen::from_ansi_rows(&format!("Progress: {t}\n\n\nstatus line"), 40, 4);
-    step_screen_delta_with(&session, pane, &rows("46%"), 0, 200, false, false).unwrap();
-    let r = step_screen_delta_with(&session, pane, &rows("47%"), 400, 200, false, false).unwrap();
-    assert!(r.json["subframe_motion"].get("markers").is_none(), "{}", r.json["subframe_motion"]);
-    assert!(r.json.to_string().len() < 4000);
+    let mut tracker = SubWindowTracker::new(a, 0);
+    tracker.step(&b, 70);
+    tracker.step(&c, 200);
+    assert_eq!(tracker.frames_folded, 2);
+    assert_eq!(tracker.velocity_changes.len(), 2);
+    assert_eq!(tracker.velocity_changes[0].to_velocity, [0, 1]);
+    assert_eq!(tracker.velocity_changes[1].to_velocity, [0, -1]);
+    assert!(tracker.velocity_changes[1].reversal);
+    assert!(tracker.markers.values().any(|marker| marker.bounced && marker.peak_displacement == [0, 1]));
+    assert!(tracker.occluded.iter().any(|cell| cell["prev_glyph"] == "%"));
 }

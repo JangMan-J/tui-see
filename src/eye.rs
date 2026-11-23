@@ -1,50 +1,12 @@
 //! Exact terminal-cell observations, without rendering or application-specific parsing.
-use std::{hash::{DefaultHasher, Hash, Hasher}, fs::{self, File, OpenOptions}, os::{fd::AsRawFd, unix::fs::{DirBuilderExt, OpenOptionsExt}}, path::PathBuf};
 use serde_json::{json, Value};
-use crate::{look, screen::{Screen, DEFAULT_BG}, shapes::{Kind, Zones}, zellij};
-
-pub fn observe(session: Option<&str>, pane: &str) -> Result<Value, String> {
-    let p = zellij::find_pane(session, pane)?;
-    let id = p.id;
-    if p.cols == 0 || p.rows == 0 { return Err(format!("pane {id} has no viewport")); }
-    let session_key = session.map(str::to_owned).or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok()).ok_or("explicit session required outside Zellij")?;
-    let path = state_path(&session_key, &id)?;
-    // Serialize observation/dump/update across both CLI and MCP processes.
-    let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600)
-        .open(path.with_extension("lock")).map_err(|e| e.to_string())?;
-    let _guard = StateLock::new(lock)?;
-    let previous: Option<Saved> = match fs::read(&path) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|e| format!("invalid eye state: {e}"))?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.to_string()),
-    };
-    let dump = zellij::dump(session, &id)?;
-    let mut screen = Screen::from_ansi_rows(&dump, p.cols, p.rows);
-    screen.cursor = p.cursor;
-    let mut h = DefaultHasher::new();
-    dump.hash(&mut h);
-    let mut value = describe_state(&screen, previous.as_ref().map(|s| &s.screen), previous.as_ref().map(|s| &s.observation));
-    let at_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_millis() as u64;
-    add_timing(&mut value, previous.as_ref().map(|p| at_ms.saturating_sub(p.at_ms)));
-    let saved = Saved { screen: screen.clone(), observation: value.clone(), at_ms };
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    use std::io::Write;
-    let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(&serde_json::to_vec(&saved).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    // Also feed intermediate frame observations into the pane's 5 Hz delta tracker if active.
-    let _ = crate::delta::ingest_from_eye(&session_key, &id, &screen, at_ms);
-    value["pane"] = json!(id);
-    value["session"] = json!(session.map(str::to_owned).or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok()));
-    value["snapshot"] = json!(format!("{:016x}", h.finish()));
-    Ok(value)
-}
+use crate::{look, screen::{Screen, DEFAULT_BG}, shapes::{Kind, Zones}};
 
 pub fn describe(screen: &Screen) -> Value {
     describe_with_prev(screen, None)
 }
 
-/// Pure two-frame observation. Stateful observe also retains allocated IDs across calls.
+/// Pure two-frame observation. Use SubWindowTracker to retain IDs across many frames.
 pub fn describe_with_prev(screen: &Screen, prev_screen: Option<&Screen>) -> Value {
     let prev = prev_screen.map(|s| describe_state(s, None, None));
     describe_state(screen, prev_screen, prev.as_ref())
@@ -536,9 +498,6 @@ fn position(v: &Value) -> [usize; 2] {
     [v["pos"][0].as_u64().unwrap() as usize, v["pos"][1].as_u64().unwrap() as usize]
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Saved { screen: Screen, observation: Value, #[serde(default)] at_ms: u64 }
-
 fn add_timing(value: &mut Value, dt_ms: Option<u64>) {
     value["dt_ms"] = json!(dt_ms);
     for list in ["markers", "chips"] {
@@ -560,28 +519,6 @@ fn add_timing(value: &mut Value, dt_ms: Option<u64>) {
             if m["wall_dist"].is_object() { m["wall_dist"]["time_to_wall_ms"] = json!(time); }
         }
     }
-}
-
-struct StateLock(File);
-impl StateLock {
-    fn new(file: File) -> Result<Self, String> {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(std::io::Error::last_os_error().to_string()); }
-        Ok(Self(file))
-    }
-}
-impl Drop for StateLock {
-    fn drop(&mut self) { unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); } }
-}
-
-fn state_path(session: &str, pane: &str) -> Result<PathBuf, String> {
-    let root = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })))
-        .join("tuisee");
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(&root).map_err(|e| e.to_string())?;
-    // Hex escaping is reversible and avoids both path traversal and key collisions.
-    let key = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b == b'_' { (b as char).to_string() } else { format!("~{b:02x}") }).collect::<String>();
-    Ok(root.join(format!("state-{}-{}.json", key(session), key(pane))))
 }
 
 #[cfg(test)]

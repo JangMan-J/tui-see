@@ -1,6 +1,6 @@
-# tuisee watch: entrant specification
+# Tuisee replay engine entrant specification
 
-Protocol version 2. Status: specification v4.2, 2026-10-12 13:00 (v4.1 plus the §9 coverage note on replaced changes; this is what `tuisee gauntlet` implements). Supersedes v3 and protocol version 1. The watch, replay, and gauntlet commands implement this interface.
+Protocol version 2. Status: specification v4.2, 2026-10-12 13:00 (v4.1 plus the §9 coverage note on replaced changes; this is what `tuisee gauntlet` implements). Supersedes v3 and protocol version 1. The `run` and `gauntlet` commands use this interface for saved recordings. The live `stream` command uses the Rust frame tracker directly.
 
 Changes from v3, after reviews 004 to 006:
 - Delivery rate floor: `limits.min_delivery_ms` (default 200); an early `deliver` is deferred, not a violation (sections 3.3, 5, 6.3, 9).
@@ -22,7 +22,7 @@ This document is the full contract for writing an entrant. An entrant written to
 
 ## 1. What an entrant is
 
-`tuisee watch` sits between a terminal UI and an agent. It receives every render of a terminal pane and hands the agent only what changed since the agent's last delivery, at the right moment, with a full frame from time to time. The work is split into six steps, called slots:
+The replay engine consumes recorded terminal frames and evaluates when to deliver a keyframe or accumulated changes. The work is split into six steps, called slots:
 
 | Slot | Question it answers |
 |---|---|
@@ -199,11 +199,11 @@ One render of the pane.
 | `seq` | yes | Frame number. It increases by 1 per frame in a run and continues across resets |
 | `t` | yes | Time the frame was received |
 | `cols`, `rows` | yes | Grid size |
-| `cursor` | yes | `[r, c]` when the source reports a visible cursor; otherwise `null`. Zellij sources always give `null` |
+| `cursor` | yes | `[r, c]` when the source reports a visible cursor; otherwise `null` |
 | `cells` | if requested, `cells` source only | `rows` arrays of `cols` strings. Each string is the grapheme drawn in that cell. A blank cell is `" "`. The cell to the right of a wide character is `""` |
 | `styles` | with `cells` | Per row, runs `[start_col, length, style_index]` covering columns `0` to `cols-1` in order, with no gaps or overlaps |
 | `style_table` | with `cells` | Styles indexed by `style_index`. `fg` and `bg` are effective colours after reverse video, with defaults resolved from `theme`. Valid only for this frame |
-| `raw` | if requested, `cells` source only | Rows exactly as the source delivered them, ANSI styling included. Zellij trims trailing blanks |
+| `raw` | if requested, `cells` source only | Rows exactly as the source delivered them, ANSI styling included |
 | `pixels` | if requested; always for `image` sources | A PNG of exactly the pane viewport, `cols × cell_w` by `rows × cell_h` pixels, top-left at cell (0, 0). For `cells` sources the harness renders it with a fixed font and the theme. The file exists only until the entrant answers the request that contains it. An entrant that compares frames, such as a `detect` entrant, must decode or copy the file before it answers, because the previous frame's file is gone by the next request |
 | `objects` | if requested, `cells` source only | The numbered objects `tuisee`'s `look` reports: `id`, `kind` (`box`, `bar`, `block`, `row`, `chip`, `rule`, `text`, `glyph`), `rect`, `text` (string or null), and `parent` (id or null) |
 
@@ -487,7 +487,7 @@ Oracle entrants, which read fixture ground truth, also exist inside the harness.
 3. **Bounded.**
    - Answer `hello` within `limits.ready_ms` (default 60 s, for loading models).
    - Answer each request within `limits.call_ms` (default 2000 ms). This is the only time limit. There is no separate target; CPU time per request is reported on the scoreboard and compared, not judged.
-   - In live mode, frames are not dropped while an entrant works; they queue, and the entrant's response time adds to the agent's latency. `detect` and `separate` are called once per frame, at the source's render cadence: about 80 ms between frames from Zellij on an animated screen, and as little as 10 ms when a program writes in bursts (a 40 ms flash produces its own frame). Answer well inside that. In replay the clock is virtual and a slow entrant does not feel this, so measure your own time.
+   - In live mode, frames are not dropped while an entrant works; they queue, and the entrant's response time adds to the agent's latency. `detect` and `separate` are called once per frame, at the source's render cadence: output events may arrive as little as 10 ms apart when a program writes in bursts. Answer well inside that. In replay the clock is virtual and a slow entrant does not feel this, so measure your own time.
    - Use at most 4 GiB of memory.
    - The host has no GPU.
 4. **Neutral to content.** Do not detect or special-case specific screen text, programs, or fixtures. Scored runs use recordings that entrant writers have not seen.

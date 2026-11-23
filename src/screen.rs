@@ -1,4 +1,4 @@
-//! Terminal cell grid. Parses Zellij's `dump-screen --ansi` viewport rows into styled cells.
+//! Terminal cell grid. Parses styled viewport rows and persistent ANSI terminal state.
 
 use serde::{Serialize, Deserialize};
 
@@ -111,7 +111,7 @@ impl Screen {
         .collect()
     }
 
-    /// Viewport rows as printed by `zellij action dump-screen --ansi`: one line per row, SGR styling only.
+    /// Styled viewport rows: one line per row, with SGR styling.
     /// Each line is placed at its own row with attributes reset, so a row cannot bleed into the next.
     pub fn from_ansi_rows(text: &str, cols: usize, rows: usize) -> Screen {
         let mut parser = vt100::Parser::new(rows as u16, cols as u16, 0);

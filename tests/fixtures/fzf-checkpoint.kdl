@@ -1,5 +1,0 @@
-layout {
-    pane command="bash" {
-        args "-c" "unset FZF_DEFAULT_OPTS FZF_DEFAULT_COMMAND; selected=$(printf 'alpha\\nbeta\\ngamma\\n' | fzf --no-sort --layout=reverse --pointer='>' --no-mouse --no-color); printf '\\nSELECTED: %s\\n' \"$selected\"; read -r"
-    }
-}
