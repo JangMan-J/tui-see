@@ -572,7 +572,14 @@ def main():
             names = {tool["name"] for tool in listing["tools"]}
             assert names == TOOLS and len(listing["tools"]) == len(TOOLS), sorted(names)
             assert not listing.get("nextCursor"), "unexpected tools pagination"
-            look_schema = next(tool["inputSchema"] for tool in listing["tools"] if tool["name"] == "inspect_screen")
+            schemas = {tool["name"]: tool["inputSchema"] for tool in listing["tools"]}
+            look_schema = schemas["inspect_screen"]
+            assert [set(branch["required"]) for branch in look_schema["oneOf"]] == [
+                {"session_id"}, {"image_path", "cols", "rows"},
+            ]
+            assert {tuple(branch["required"]) for branch in schemas["stream_input"]["oneOf"]} == {
+                ("key",), ("text",), ("click",),
+            }
             assert {"session_id", "image_path", "cols", "rows"} <= set(look_schema["properties"]), look_schema
             assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
             check_stream(client)
