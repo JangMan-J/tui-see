@@ -15,6 +15,8 @@ use crate::shapes::{self, Kind, Obj, Rect, Zones};
 use crate::region::Region;
 
 pub enum Source {
+    ActiveWindow { cols: usize, rows: usize, viewport: Option<String> },
+    CaptureCommand { argv: Vec<String>, cols: usize, rows: usize },
     /// `viewport`: `x,y,w,h` in pixels; detected when absent.
     Image { path: PathBuf, cols: usize, rows: usize, viewport: Option<String> },
 }
@@ -86,12 +88,30 @@ pub fn look(opts: &Options) -> Result<Look, String> {
 }
 
 pub fn look_region(opts: &Options, region: Option<&Region>) -> Result<Look, String> {
-    let Source::Image { path, cols, rows, viewport: given } = &opts.source;
-    let (cols, rows) = (*cols, *rows);
+    let (img, label, cols, rows, given) = match &opts.source {
+        Source::ActiveWindow { cols, rows, viewport } => {
+            Screen::validate_capture_size(*cols, *rows)?;
+            (crate::desktop_capture::active_window()?, "active desktop window".to_owned(), *cols, *rows, viewport)
+        }
+        Source::CaptureCommand { argv, cols, rows } => {
+            Screen::validate_capture_size(*cols, *rows)?;
+            let screen = crate::ansi_capture::capture_rows(argv, *cols, *rows)?;
+            return inspect_screen_region(&screen, "live terminal capture", opts.zones, opts.max_objects, opts.overlay, region);
+        }
+        Source::Image { path, cols, rows, viewport } => {
+            let image = image::open(path).map_err(|e| format!("cannot read image {}: {e}", path.display()))?.to_rgb8();
+            (image, format!("image {}", path.display()), *cols, *rows, viewport)
+        }
+    };
     let region = region.map(|r| r.resolve(rows, cols, opts.zones)).transpose()?;
-    let img = image::open(path).map_err(|e| format!("cannot read image {}: {e}", path.display()))?.to_rgb8();
     let viewport = match given {
         Some(s) => grid::parse(s, cols, rows)?,
+        None if matches!(&opts.source, Source::ActiveWindow { .. }) => grid::Viewport {
+            x: 0.0, y: 0.0,
+            cell_w: f64::from(img.width()) / cols as f64,
+            cell_h: f64::from(img.height()) / rows as f64,
+            detected: false,
+        },
         None => grid::detect(&img, cols, rows),
     };
     let img = grid::crop(&img, &viewport, cols, rows)?;
@@ -100,7 +120,7 @@ pub fn look_region(opts: &Options, region: Option<&Region>) -> Result<Look, Stri
     let objs = select_objects(shapes::annotate(shapes::assemble(&features), &zones), region, &zones, None);
     let mut hash = DefaultHasher::new();
     img.as_raw().hash(&mut hash);
-    let source = format!("image {} · {} · shapes only, no text (a screenshot carries no characters)", path.display(), viewport.describe(cols, rows));
+    let source = format!("{label} · {} · shapes only", viewport.describe(cols, rows));
     finish(&source, cols, rows, None, Some(viewport), zones, objs, opts.max_objects, hash.finish(), opts.overlay.then_some(img), region)
 }
 

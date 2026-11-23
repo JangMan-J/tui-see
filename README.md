@@ -1,10 +1,10 @@
 # Tuisee (`tuisee`)
 
-Tuisee lets an agent drive a terminal program with keys, text, and mouse clicks, and see the resulting changes as positioned text, styles, and motion. Microsoft `tui-test` captures the program’s terminal output. Tuisee interprets that output in Rust and sends a baseline followed by compact updates. It can also locate and number shapes in a terminal screenshot.
+Tuisee lets an agent drive a terminal program with keys, text, and mouse clicks, and see the resulting changes as positioned text, styles, and motion. Microsoft `tui-test` captures the program’s terminal output. Tuisee interprets that output in Rust and sends a baseline followed by compact updates. For an already-running terminal, Tuisee can capture the viewport itself and return numbered objects with cell coordinates.
 
 ## Build and install
 
-Building requires Rust on Linux. Live streaming uses Microsoft `tui-test`. Screenshot analysis uses fontconfig and a monospace font.
+Building requires Rust on Linux. Live streaming uses Microsoft `tui-test`. Active-window inspection uses Spectacle on KDE Wayland, or xprop and ImageMagick import on X11. Terminal-row capture also works on a headless machine. Rendering a numbered overlay uses fontconfig and a monospace font.
 
 ```sh
 cargo build --release --locked
@@ -50,7 +50,7 @@ Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio ser
 | `steer` | Guide a moving chip toward a target along unblocked axes. Use `safe_hold` to arm the guard when it arrives. |
 | `guard` | Arm, inspect, or stop a bounded background reflex that turns away from walls and specified glyphs. |
 | `delta` | Request a cropped visual change with numbered shapes, cell coordinates, and motion since the previous image observation. |
-| `inspect_screen` | Pass `session_id` to inspect a live grid, or pass `image_path` or `ansi_path` with `cols` and `rows` to inspect an external capture. Returns numbered shapes, lettered zones, and cell bounds. Request `image: true` for the matching overlay. |
+| `inspect_screen` | Locate objects using a live `session_id`, a terminal viewport command (`capture_argv`), or the focused desktop window (`active_window: true`). The last two require `cols` and `rows`. Request `image: true` for the optional overlay. |
 | `inspect_ansi` | Read styled text rows from a live session. Supply the same `session_id` and optional `region` as for live `inspect_screen`. |
 
 The ANSI snapshot appears once in `content[0].text`, with CRLF between rows. It preserves cell spacing, effective colors, bold, dim and underline. A wide glyph cut by a region boundary appears as a space. The metadata carries the screen dimensions, absolute region, visible cursor within the region and observation `seq`. Only an explicit `inspect_ansi` call returns this dump.
@@ -67,7 +67,9 @@ When a recording is available, Tuisee can follow its timestamped ANSI events. Ot
 
 For a terminal managed elsewhere, use its interactive attach client as the `argv` of `stream_start` when available. This starts a client connected to the original app. The host terminal determines what happens when its client disconnects.
 
-For one observation, give `inspect_screen` a capture made by the terminal or desktop. For example, `{"ansi_path":"/tmp/viewport.ansi","cols":100,"rows":30,"image":true}` recognizes text and adds the numbered overlay. The file contains one UTF-8 row per terminal row and may include ANSI styles. `image_path` accepts a PNG or JPEG with the same cell dimensions. File inspections require no live handle.
+For a single observation, `inspect_screen` can acquire the screen itself. Pass the terminal's viewport export command in `capture_argv` to keep acquisition text-based. Tuisee runs the executable and literal arguments on the server, reads its UTF-8 rows (including ANSI styles), and returns recognized objects with text and coordinates. For example, a 100×30 named tui-test terminal can be inspected with `{"capture_argv":["tui-test","--session","demo","text"],"cols":100,"rows":30}`.
+
+On a graphical desktop, `{"active_window":true,"cols":100,"rows":30}` captures the focused window inside Tuisee and returns numbered shapes and cell bounds. Keep the target terminal focused for this call. The default grid covers the window client area. If the terminal adds tabs, menus or padding, use `viewport` to specify the terminal area as `x,y,width,height` in pixels. This pixel source supplies geometry. Use a cell or ANSI source when the agent needs the actual text. Both live sources accept `region`; the overlay is opt-in. Existing PNG, JPEG and ANSI files remain supported for offline inspection.
 
 ### Inspect or follow a region
 
@@ -89,14 +91,16 @@ Use the `session_id` returned by `stream_start` or `stream_attach` for each oper
 
 Use `steer` for a marker that continues moving after a keypress. The optional guard uses the marker’s observed or retained heading to check the next cell and nearby wall. It tries an unobstructed perpendicular turn and logs actions. The surrounding detected box supplies the default boundary. Optional inclusive `bounds` in the order top, left, bottom, right can narrow the permitted area. Pass the same rectangle as `hold_bounds` to `steer` with `safe_hold: true` to arm it at arrival in the same call. TTL, action limits and explicit stop bound the worker’s lifetime.
 
-## Inspect a screenshot
+## Inspect a terminal from the CLI
 
 ```sh
+tuisee look --active-window --cols 100 --rows 30
+tuisee look --cols 100 --rows 30 --capture-command tui-test --session demo text
 tuisee look --image shot.png --cols 120 --rows 40
 tuisee look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
 ```
 
-Each object has a zone letter, inclusive zero-based row and column bounds, and a containing object where applicable. The optional overlay uses the same numbers as the object list. Screenshot analysis reports geometry. Read a live stream for text.
+Each object has a zone letter, inclusive zero-based row and column bounds, and a containing object where applicable. The optional overlay uses the same numbers as the object list. Desktop captures and saved images report geometry. A live session or viewport-export command also supplies terminal text.
 
 ## Work with saved frames
 

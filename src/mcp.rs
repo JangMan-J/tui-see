@@ -10,35 +10,54 @@ use std::sync::Arc;
 
 use crate::look::{self, Options, Source};
 
+fn inspect_source_schema(schema: &mut schemars::Schema) {
+    use serde_json::json;
+    let sources = [
+        ("session_id", json!({"type":"string"})),
+        ("image_path", json!({"type":"string"})),
+        ("ansi_path", json!({"type":"string"})),
+        ("capture_argv", json!({"type":"array", "minItems":1})),
+        ("active_window", json!({"const":true})),
+    ];
+    let mut branches = Vec::new();
+    for (name, selector) in &sources {
+        let mut fields = json!({});
+        for (other, _) in &sources { fields[*other] = json!({"type":"null"}); }
+        fields[*name] = selector.clone();
+        let mut required = vec![*name];
+        for dimension in ["cols", "rows"] {
+            fields[dimension] = if *name == "session_id" { json!({"type":"null"}) } else {
+                required.push(dimension);
+                json!({"type":"integer", "minimum":1})
+            };
+        }
+        if !matches!(*name, "active_window" | "image_path") {
+            fields["viewport"] = json!({"type":"null"});
+        }
+        branches.push(json!({"required":required, "properties":fields}));
+    }
+    schema.insert("oneOf".into(), json!(branches));
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("oneOf" = [
-    {"required": ["session_id"], "properties": {
-        "session_id": {"type": "string"}, "image_path": {"type": "null"}, "ansi_path": {"type": "null"},
-        "cols": {"type": "null"}, "rows": {"type": "null"}, "viewport": {"type": "null"}
-    }},
-    {"required": ["image_path", "cols", "rows"], "properties": {
-        "image_path": {"type": "string"}, "session_id": {"type": "null"}, "ansi_path": {"type": "null"},
-        "cols": {"type": "integer", "minimum": 1}, "rows": {"type": "integer", "minimum": 1}
-    }},
-    {"required": ["ansi_path", "cols", "rows"], "properties": {
-        "ansi_path": {"type": "string"}, "session_id": {"type": "null"},
-        "image_path": {"type": "null"}, "viewport": {"type": "null"},
-        "cols": {"type": "integer", "minimum": 1}, "rows": {"type": "integer", "minimum": 1}
-    }}
-]))]
+#[schemars(transform = inspect_source_schema)]
 pub struct InspectParams {
     /// Live source. Supply a session_id from stream_start, stream_attach or stream_list.
     pub session_id: Option<String>,
-    /// Screenshot source. Supply its path, cols and rows together.
+    /// Inspect the focused terminal window on this desktop. Set true and supply cols and rows.
+    pub active_window: Option<bool>,
+    /// Local read command that prints the selected terminal's viewport rows (ANSI or plain UTF-8). Supply executable and literal arguments, cols and rows.
+    pub capture_argv: Option<Vec<String>>,
+    /// Saved screenshot for offline inspection. Supply its path, cols and rows together.
     pub image_path: Option<String>,
     /// UTF-8 file of styled terminal rows from an external capture. Supply cols and rows.
     pub ansi_path: Option<String>,
-    /// Width in cells for a file source.
+    /// Terminal width in cells. Omit for session_id.
     pub cols: Option<usize>,
-    /// Height in cells for a file source.
+    /// Terminal height in cells. Omit for session_id.
     pub rows: Option<usize>,
-    /// Screenshot terminal area in pixels, formatted as "x,y,width,height". Detected when omitted.
+    /// Terminal area in pixels, "x,y,width,height". Active windows default to the whole client area. Set this to exclude tabs or padding. Saved images use automatic detection.
     pub viewport: Option<String>,
     /// Include a numbered PNG overlay. Default false.
     pub image: Option<bool>,
@@ -493,8 +512,8 @@ impl Server {
     }
 
     #[tool(
-        description = "Locate numbered objects and their absolute cell bounds. Use a live session_id, or inspect a capture from any terminal with image_path or ansi_path plus cols and rows. ANSI rows include text. Screenshots provide shapes only. Use image=true for a numbered overlay, region for part of the screen, or inspect_ansi for styled text rows. To reconstruct cells, get a keyframe from stream_start or stream_read.",
-        annotations(read_only_hint = true, open_world_hint = false)
+        description = "Locate numbered objects on a running terminal. Use its session_id, or pass capture_argv to read its terminal rows directly. Use active_window=true for desktop window geometry. Both one-shot sources need cols and rows. Results are objects and cell coordinates. Set image=true only when you need an overlay. File sources support offline inspection.",
+        annotations(read_only_hint = false, open_world_hint = true)
     )]
     async fn inspect_screen(&self, Parameters(p): Parameters<InspectParams>) -> Result<CallToolResult, rmcp::ErrorData> {
         let zones = match p.zones.as_deref().map(look::parse_zones).transpose() {
@@ -503,14 +522,19 @@ impl Server {
         };
         let max_objects = p.max_objects.unwrap_or(look::DEFAULT_MAX_OBJECTS);
         let overlay = p.image.unwrap_or(false);
-        enum Target { Stream(String), Image(Source), Ansi(String, usize, usize) }
-        let target = match (p.session_id, p.image_path, p.ansi_path, p.cols, p.rows, p.viewport) {
-            (Some(id), None, None, None, None, None) => Target::Stream(id),
-            (None, Some(path), None, Some(cols), Some(rows), viewport) if cols > 0 && rows > 0 => {
-                Target::Image(Source::Image { path: path.into(), cols, rows, viewport })
-            }
-            (None, None, Some(path), Some(cols), Some(rows), None) => Target::Ansi(path, cols, rows),
-            _ => return fail("supply a live session_id, or one image_path or ansi_path with positive cols and rows. viewport applies only to screenshots".into()),
+        enum Target { Stream(String), Look(Source), AnsiFile(String, usize, usize) }
+        let source = (p.session_id, p.capture_argv, p.active_window, p.image_path, p.ansi_path);
+        let target = match (source, p.cols, p.rows, p.viewport) {
+            ((Some(id), None, None, None, None), None, None, None) => Target::Stream(id),
+            ((None, Some(argv), None, None, None), Some(cols), Some(rows), None) =>
+                Target::Look(Source::CaptureCommand { argv, cols, rows }),
+            ((None, None, Some(true), None, None), Some(cols), Some(rows), viewport) =>
+                Target::Look(Source::ActiveWindow { cols, rows, viewport }),
+            ((None, None, None, Some(path), None), Some(cols), Some(rows), viewport) if cols > 0 && rows > 0 =>
+                Target::Look(Source::Image { path: path.into(), cols, rows, viewport }),
+            ((None, None, None, None, Some(path)), Some(cols), Some(rows), None) =>
+                Target::AnsiFile(path, cols, rows),
+            _ => return fail("choose one source: session_id alone, or capture_argv, active_window=true, image_path or ansi_path with cols and rows. viewport applies to pixel sources.".into()),
         };
         let streams = self.streams.clone();
         match tokio::task::spawn_blocking(move || {
@@ -522,11 +546,11 @@ impl Server {
                     looked.json["session_id"] = serde_json::json!(id);
                     Ok::<_, String>(looked)
                 }
-                Target::Ansi(path, cols, rows) => {
+                Target::AnsiFile(path, cols, rows) => {
                     let screen = crate::screen::Screen::read_ansi_viewport(std::path::Path::new(&path), cols, rows)?;
                     look::inspect_screen_region(&screen, &format!("ANSI file {path}"), zones, max_objects, overlay, p.region.as_ref())
                 }
-                Target::Image(source) => look::look_region(&Options { source, zones, max_objects, overlay }, p.region.as_ref()),
+                Target::Look(source) => look::look_region(&Options { source, zones, max_objects, overlay }, p.region.as_ref()),
             }
         }).await {
             Ok(Ok(looked)) => {

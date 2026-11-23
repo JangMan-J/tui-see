@@ -594,6 +594,24 @@ def check_attach(client, server, environment, timeout):
         # behavior. It does not pass a tuisee capture config or recording path.
         command("run", "--cols", "40", "--rows", "12", sys.executable,
                 str(ROOT / "tests/fixtures/owned_session.py"), "--regional")
+        deadline = time.monotonic() + timeout
+        while "READY" not in command("state")["data"]["text"]:
+            assert time.monotonic() < deadline, "external terminal never became ready"
+            time.sleep(0.05)
+        # Read an independently launched terminal through its native viewport
+        # export. This one-shot capture must not create a stream or echo its dump.
+        before_capture = call("stream_list")["sessions"]
+        capture = [native, "--session", name, "text"]
+        captured = call_tool(client, "inspect_screen", capture_argv=capture, cols=40, rows=12)
+        data = captured["structuredContent"]
+        assert (data["cols"], data["rows"]) == (40, 12), data
+        assert any(obj["kind"] == "box" and obj["cells"] == [0, 0, 6, 14] for obj in data["objects"]), data
+        assert any(obj["cells"] == [3, 3, 3, 3] and obj.get("text") == "X" for obj in data["objects"]), data
+        assert not {"ansi", "cells", "runs", "update"} & data.keys(), data
+        assert not any(item["type"] == "image" for item in captured["content"]), "capture image must be opt-in"
+        assert all("┌─────────────┐" not in item.get("text", "") for item in captured["content"]), captured
+        png_size(call_tool(client, "inspect_screen", capture_argv=capture, cols=40, rows=12, image=True))
+        assert call("stream_list")["sessions"] == before_capture
         listing = call("stream_list")
         assert name in listing["external_sessions"], listing
         first = call("stream_attach", name=name)
@@ -707,11 +725,15 @@ def main():
             assert {frozenset(branch["required"]) for branch in look_schema["oneOf"]} == {
                 frozenset({"session_id"}), frozenset({"image_path", "cols", "rows"}),
                 frozenset({"ansi_path", "cols", "rows"}),
+                frozenset({"capture_argv", "cols", "rows"}),
+                frozenset({"active_window", "cols", "rows"}),
             }
             assert {tuple(branch["required"]) for branch in schemas["stream_input"]["oneOf"]} == {
                 ("key",), ("text",), ("click",),
             }
-            assert {"session_id", "image_path", "ansi_path", "cols", "rows"} <= set(look_schema["properties"]), look_schema
+            assert {"session_id", "image_path", "ansi_path", "capture_argv", "active_window", "cols", "rows"} <= set(look_schema["properties"]), look_schema
+            active_source = next(branch for branch in look_schema["oneOf"] if "active_window" in branch["required"])
+            assert active_source["properties"]["active_window"]["const"] is True, active_source
             assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
             check_ansi_file(client)
             check_stream(client)
@@ -761,7 +783,7 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, external attach/detach/disconnect, act_at/steer/guard, regional baselines/deltas/input/overlays, ANSI snapshots/files, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, native one-shot capture, external attach/detach/disconnect, act_at/steer/guard, regional baselines/deltas/input/overlays, ANSI snapshots/files, cropped delta, live numbered shapes, inspect_screen + compatibility aliases; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
     print(f"PASS real TuiGames Mines: {args.mines}" if args.mines else "SKIP real TuiGames Mines: executable absent (supply --mines)")
 

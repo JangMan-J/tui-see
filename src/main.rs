@@ -27,15 +27,22 @@ enum Cmd {
         #[arg(last = true, required = true)]
         program: Vec<String>,
     },
-    /// Read a terminal screenshot as numbered geometric objects (without OCR).
+    /// Inspect a running terminal as numbered objects and coordinates.
+    #[command(group(clap::ArgGroup::new("look_source").required(true).args(["image", "active_window", "capture_argv"])))]
     Look {
         /// PNG or JPEG screenshot containing a terminal viewport.
         #[arg(long)]
-        image: PathBuf,
-        /// Terminal columns in the screenshot.
+        image: Option<PathBuf>,
+        /// Capture the focused terminal window on the current desktop.
+        #[arg(long)]
+        active_window: bool,
+        /// Read viewport rows from this executable and its literal arguments. Put this option last.
+        #[arg(long = "capture-command", num_args = 1.., allow_hyphen_values = true, conflicts_with = "viewport")]
+        capture_argv: Vec<String>,
+        /// Terminal columns.
         #[arg(long)]
         cols: usize,
-        /// Terminal rows in the screenshot.
+        /// Terminal rows.
         #[arg(long)]
         rows: usize,
         /// Terminal viewport inside the screenshot as x,y,w,h pixels; detected when absent.
@@ -187,8 +194,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 out.write_all(b"\n").and_then(|_| out.flush()).map_err(|e| e.to_string())
             })
         }
-        Cmd::Look { image, cols, rows, viewport, zones, max_objects, json, out, overlay } => {
-            let source = Source::Image { path: image, cols, rows, viewport };
+        Cmd::Look { image, active_window, capture_argv, cols, rows, viewport, zones, max_objects, json, out, overlay } => {
+            let source = if let Some(path) = image {
+                Source::Image { path, cols, rows, viewport }
+            } else if active_window {
+                Source::ActiveWindow { cols, rows, viewport }
+            } else {
+                Source::CaptureCommand { argv: capture_argv, cols, rows }
+            };
             let l = look::look(&Options { source, zones: look::parse_zones(&zones)?, max_objects, overlay: overlay || out.is_some() })?;
             if let Some(out) = out {
                 std::fs::write(&out, &l.png).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
@@ -317,7 +330,7 @@ mod cli_tests {
         let args = ["tuisee", "look", "--image", "shot.png", "--cols", "80", "--rows", "24"];
         match Cli::try_parse_from(args).unwrap().cmd.unwrap() {
             Cmd::Look { image, cols, rows, overlay, .. } => {
-                assert_eq!(image, PathBuf::from("shot.png"));
+                assert_eq!(image, Some(PathBuf::from("shot.png")));
                 assert_eq!((cols, rows), (80, 24));
                 assert!(!overlay);
             }

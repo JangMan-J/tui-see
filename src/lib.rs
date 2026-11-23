@@ -18,6 +18,8 @@ pub mod shapes;
 pub mod watch;
 
 pub mod stream;
+mod ansi_capture;
+mod desktop_capture;
 mod tui_test;
 mod vision_stream;
 mod stream_sessions;
