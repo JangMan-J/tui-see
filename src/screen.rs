@@ -122,7 +122,15 @@ impl Screen {
             bytes.extend_from_slice(line.trim_end_matches('\r').as_bytes());
         }
         parser.process(&bytes);
-        let screen = parser.screen();
+        let mut screen = Self::from_vt(parser.screen());
+        screen.cursor = None;
+        screen
+    }
+
+    /// Snapshot the active viewport of a persistent ANSI parser.
+    pub fn from_vt(screen: &vt100::Screen) -> Screen {
+        let (rows, cols) = screen.size();
+        let (cols, rows) = (usize::from(cols), usize::from(rows));
         let mut cells = Vec::with_capacity(cols * rows);
         for r in 0..rows {
             for c in 0..cols {
@@ -148,7 +156,9 @@ impl Screen {
                 });
             }
         }
-        Screen { cols, rows, cells, cursor: None }
+        let (r, c) = screen.cursor_position();
+        let cursor = (!screen.hide_cursor()).then_some((usize::from(r), usize::from(c)));
+        Screen { cols, rows, cells, cursor }
     }
 
     /// Rebuild a screen from an entrant-spec frame (`cells`, `styles`, `style_table`; section 4.1).

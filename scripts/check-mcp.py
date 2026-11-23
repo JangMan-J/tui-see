@@ -16,7 +16,7 @@ import threading
 import time
 
 
-TOOLS = {"act_at", "delta", "grid", "guard", "input", "look", "panes", "steer", "wait"}
+TOOLS = {"act_at", "delta", "grid", "guard", "input", "look", "panes", "steer", "wait", "stream_start", "stream_read", "stream_stop"}
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -68,6 +68,33 @@ class Client:
             if "error" in message:
                 raise AssertionError(f"MCP {method} failed: {message['error']}")
             return message["result"]
+
+
+def check_stream(client):
+    def call(name, **arguments):
+        response = client.request("tools/call", {"name": name, "arguments": arguments})
+        assert not response.get("isError", False), response
+        return response["structuredContent"]
+
+    # The target changes one styled cell and stays alive for explicit cleanup.
+    target = "import sys,time;print('screen baseline',flush=True);time.sleep(.5);sys.stdout.write('\\x1b[1;1H\\x1b[31mR');sys.stdout.flush();time.sleep(10)"
+    first = call("stream_start", argv=[sys.executable, "-c", target], cols=40, rows=8)
+    session_id = first["session_id"]
+    try:
+        assert first["update"]["type"] == "keyframe", first
+        seq = first["seq"]
+        for _ in range(5):
+            result = call("stream_read", session_id=session_id, after_seq=seq, timeout_ms=2000)
+            assert result["update"], result
+            seq = result["seq"]
+            if result["update"]["type"] == "delta":
+                break
+        else:
+            raise AssertionError("expected a sparse screen change")
+        baseline = call("stream_read", session_id=session_id, timeout_ms=0)
+        assert baseline["update"]["type"] == "keyframe" and baseline["seq"] == seq, baseline
+    finally:
+        assert call("stream_stop", session_id=session_id)["stopped"]
 
 
 def check_vision(result):
@@ -125,6 +152,7 @@ def main():
             names = {tool["name"] for tool in listing["tools"]}
             assert names == TOOLS and len(listing["tools"]) == len(TOOLS), sorted(names)
             assert not listing.get("nextCursor"), "unexpected tools pagination"
+            check_stream(client)
             arguments = {"image_path": str(fixture), "cols": 100, "rows": 30, "image": True}
             looked = client.request("tools/call", {"name": "look", "arguments": arguments})
             objects, size = check_vision(looked)
@@ -151,7 +179,7 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, look + tui_look; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream, look + tui_look; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
 
 

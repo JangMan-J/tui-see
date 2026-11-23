@@ -1,6 +1,6 @@
 # Tuisee (`tuisee`)
 
-Tuisee reads a Zellij pane or a terminal screenshot and returns numbered objects: boxes, colour bands, buttons, rules, and text. Each object has a zone letter and cell coordinates. An optional overlay image carries the same numbers. Detection uses terminal cells, colours, geometry, and changes over time, without rules for particular applications or prompts.
+Tuisee streams a program’s terminal changes through Microsoft `tui-test`. It also reads a Zellij pane or a terminal screenshot and returns numbered objects: boxes, colour bands, buttons, rules, and text. Each object has a zone letter and cell coordinates. An optional overlay image carries the same numbers. Detection uses terminal cells, colours, geometry, and changes over time, without rules for particular applications or prompts.
 
 The live harness also sends explicit input and waits for visible text.
 See [LIVE-HARNESS.md](LIVE-HARNESS.md) for the agent loop, build steps, and owned fzf demonstration.
@@ -8,7 +8,7 @@ The input receipt confirms dispatch only, never the intended effect.
 
 ## Build and install
 
-Requires Rust, Linux, fontconfig and a monospace font. Live panes require Zellij with `list-panes --json`, targeted `dump-screen`, and `subscribe` support, plus Coreutils `timeout`. Screenshot input works without a running Zellij session.
+Requires Rust, Linux, fontconfig and a monospace font. The stream command requires Microsoft `tui-test`. Capturing existing Zellij panes requires Zellij with `list-panes --json`, targeted `dump-screen`, and `subscribe` support, plus Coreutils `timeout`. Screenshot input works without a running Zellij session.
 
 ```sh
 cargo build --release --locked
@@ -42,6 +42,9 @@ Add the entry to your MCP client's configuration. `tuisee mcp` starts the stdio 
 
 | Tool | What it does |
 |---|---|
+| `stream_start` | Starts a program in a private tui-test terminal and returns its first keyframe and session ID |
+| `stream_read` | Reads the next update after a sequence number, or a fresh keyframe when the reader needs to catch up |
+| `stream_stop` | Stops the owned program and closes its capture session |
 | `panes` | Lists visible Zellij terminal and plugin panes, dimensions, title, tab, focus, and the calling pane |
 | `look` | Returns numbered objects and JSON in `structuredContent`, with an optional overlay image |
 | `delta` | Returns cropped image changes, keyframes, and motion between observations |
@@ -106,6 +109,20 @@ tuisee frames --from-zellij-jsonl capture.jsonl --cols 100 --dt-ms 200 --out fra
 ```
 
 `frames --record` records a fixture in an isolated Zellij session. `watch`, `run`, and `gauntlet` provide live observation, saved-frame replay, and comparisons of entrant combinations. Use each command's `--help` for its options.
+
+## Stream a terminal through tui-test
+
+```sh
+tuisee stream --cols 82 --rows 30 -- ./my-tui
+```
+
+Tuisee launches the command in a private [Microsoft tui-test](https://github.com/microsoft/tui-test) terminal. Its timestamped ANSI output feeds a persistent Rust terminal emulator. A program can split an escape sequence across writes, overwrite a previous cell, or switch screen buffers. The private recording grows for the lifetime of the session and is removed when it closes. Output events are the units Tuisee observes. An application can combine several drawing operations in one event.
+
+The CLI writes one JSON update per line. The first update establishes the viewport. Later updates describe changed cells by position and style, with motion observed between deliveries. Each update reports up to 64 entries per motion list and counts any omitted details. The ordinary delivery interval is at least 200 ms. A quiet screen produces no periodic keyframe. Tuisee sends a fresh baseline when the dimensions change or when encoding the whole screen costs less than describing the changes. An MCP reader can also request a fresh baseline by omitting its sequence number. A reader that falls behind receives the current screen with `resync: true`. Motion history from missed deliveries is unavailable.
+
+Coordinates are zero-based. A keyframe fills the grid from `fill`, then applies the positioned `runs`. A delta applies runs to `base_seq`. Each run uses a local style index and carries text, individual graphemes, or a repeated glyph and count. `cursor` gives the current position or null for hidden. `observed_at_ms` timestamps the source, while `t_ms` timestamps delivery.
+
+For programs paced by a clock supported by libfaketime, you can slow the program itself. For example, `tuisee stream -- faketime -m -f "+0 x0.25" ./my-tui` runs its clock at quarter speed. The capture and delivery clocks continue at normal speed.
 
 ## How it works
 

@@ -18,6 +18,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run a program under tui-test and print terminal keyframes and deltas as NDJSON.
+    Stream {
+        #[arg(long, default_value_t = 80)]
+        cols: u16,
+        #[arg(long, default_value_t = 24)]
+        rows: u16,
+        /// Program and arguments, following --.
+        #[arg(last = true, required = true)]
+        program: Vec<String>,
+    },
     /// Read a Zellij pane (exact text) or a screenshot (shapes only) as numbered objects.
     Look {
         /// Zellij pane id, for example terminal_3 or 3.
@@ -301,6 +311,22 @@ fn run(cli: Cli) -> Result<(), String> {
         return Ok(());
     }
     match cli.cmd.ok_or("give a command or --mcp")? {
+        Cmd::Stream { cols, rows, program } => {
+            use std::io::Write;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            static STOP: AtomicBool = AtomicBool::new(false);
+            extern "C" fn stop(_: libc::c_int) { STOP.store(true, Ordering::Relaxed); }
+            // This command owns the foreground capture. Allow its session to close on interruption.
+            unsafe {
+                libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
+                libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
+            }
+            let mut out = std::io::stdout().lock();
+            tuisee::stream::run(&program, cols, rows, &STOP, |event, _| {
+                serde_json::to_writer(&mut out, &event).map_err(|e| e.to_string())?;
+                out.write_all(b"\n").and_then(|_| out.flush()).map_err(|e| e.to_string())
+            })
+        }
         Cmd::Look { pane, session, image, cols, rows, viewport, zones, max_objects, json, out, overlay } => {
             let source = match (pane, image) {
                 (Some(pane), None) => Source::Pane { session, pane },

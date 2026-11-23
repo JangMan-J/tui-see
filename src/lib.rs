@@ -19,3 +19,8 @@ pub mod screen;
 pub mod shapes;
 pub mod watch;
 pub mod zellij;
+
+pub mod stream;
+mod tui_test;
+mod vision_stream;
+mod stream_sessions;

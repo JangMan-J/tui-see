@@ -6,6 +6,7 @@ use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use std::sync::Arc;
 
 use crate::look::{self, Options, Source};
 use crate::zellij;
@@ -120,19 +121,96 @@ pub struct GuardParams {
     pub stop: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StreamStartParams {
+    /// Executable and arguments to run in an owned Microsoft tui-test terminal. No shell expansion.
+    pub argv: Vec<String>,
+    /// Terminal columns; default 100.
+    pub cols: Option<u16>,
+    /// Terminal rows; default 30. At most 40000 cells total.
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StreamReadParams {
+    pub session_id: String,
+    /// Last sequence consumed. Omit for a new consumer's complete current baseline.
+    pub after_seq: Option<u64>,
+    /// Wait for a new update, 0..10000 ms; default 1000. Zero polls without waiting.
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StreamStopParams {
+    pub session_id: String,
+}
+
 #[derive(Clone)]
 pub struct Server {
     tool_router: ToolRouter<Self>,
+    streams: Arc<crate::stream_sessions::Sessions>,
 }
 
 fn fail(msg: String) -> Result<CallToolResult, rmcp::ErrorData> {
     Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
 }
 
+fn stream_result(value: serde_json::Value) -> CallToolResult {
+    let id = value["session_id"].as_str().unwrap_or("unknown");
+    let summary = if value["stopped"] == true {
+        format!("Stream {id} stopped.")
+    } else {
+        format!("Stream {id}: seq={}, baseline={}, resync={}, ended={}, timed_out={}. Visual data is in structuredContent.",
+            value["seq"], value["baseline"], value["resync"], value["ended"], value["timed_out"])
+    };
+    let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
+    result.structured_content = Some(value);
+    result
+}
+
 #[tool_router]
 impl Server {
     pub fn new() -> Self {
-        Self { tool_router: Self::tool_router() }
+        Self { tool_router: Self::tool_router(), streams: Arc::new(crate::stream_sessions::Sessions::default()) }
+    }
+
+    #[tool(
+        description = "Start an owned Microsoft tui-test terminal running argv and receive a stream handle plus its initial complete visual baseline. Geometry and changes are application-independent. Up to eight streams per MCP server; call stream_stop when finished. The program is terminated when stopped or when this MCP server disconnects.",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = true)
+    )]
+    async fn stream_start(&self, Parameters(p): Parameters<StreamStartParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let streams = self.streams.clone();
+        match tokio::task::spawn_blocking(move || streams.start(p.argv, p.cols.unwrap_or(100), p.rows.unwrap_or(30))).await {
+            Ok(Ok(value)) => Ok(stream_result(value)),
+            Ok(Err(error)) => fail(error),
+            Err(error) => fail(format!("stream start: {error}")),
+        }
+    }
+
+    #[tool(
+        description = "Read a terminal stream update with a bounded wait. Omit after_seq to receive the current complete baseline immediately. Otherwise pass the last returned seq. A current reader receives the next delta; a slow reader receives a complete keyframe with resync=true. Only the latest delta and baseline are retained, so consumer speed cannot grow memory. ended and timed_out distinguish completion from no update yet.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn stream_read(&self, Parameters(p): Parameters<StreamReadParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let streams = self.streams.clone();
+        match tokio::task::spawn_blocking(move || streams.read(&p.session_id, p.after_seq, p.timeout_ms.unwrap_or(1000))).await {
+            Ok(Ok(value)) => Ok(stream_result(value)),
+            Ok(Err(error)) => fail(error),
+            Err(error) => fail(format!("stream read: {error}")),
+        }
+    }
+
+    #[tool(
+        description = "Stop an owned terminal stream, terminate its program, and release its handle and retained frames. This waits for the stream worker to clean up its child process.",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = false, open_world_hint = false)
+    )]
+    async fn stream_stop(&self, Parameters(p): Parameters<StreamStopParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let streams = self.streams.clone();
+        match tokio::task::spawn_blocking(move || streams.stop(&p.session_id)).await {
+            Ok(Ok(value)) => Ok(stream_result(value)),
+            Ok(Err(error)) => fail(error),
+            Err(error) => fail(format!("stream stop: {error}")),
+        }
     }
 
     #[tool(
@@ -352,7 +430,7 @@ mod tests {
         let srv = Server::new();
         let mut names: Vec<String> = srv.tool_router.list_all().into_iter().map(|t| t.name.into_owned()).collect();
         names.sort();
-        assert_eq!(names, vec!["act_at", "delta", "grid", "guard", "input", "look", "panes", "steer", "wait"]);
+        assert_eq!(names, vec!["act_at", "delta", "grid", "guard", "input", "look", "panes", "steer", "stream_read", "stream_start", "stream_stop", "wait"]);
         let legacy_prefix = ["t", "u", "i", "_"].concat();
         for clean in &names {
             assert!(srv.get_tool(clean).is_some());
@@ -362,7 +440,13 @@ mod tests {
 }
 
 pub async fn serve() -> Result<(), String> {
-    let running = Server::new().serve(rmcp::transport::stdio()).await.map_err(|e| format!("mcp start: {e}"))?;
-    running.waiting().await.map_err(|e| format!("mcp stopped: {e}"))?;
-    Ok(())
+    let server = Server::new();
+    let streams = server.streams.clone();
+    let result = async {
+        let running = server.serve(rmcp::transport::stdio()).await.map_err(|e| format!("mcp start: {e}"))?;
+        running.waiting().await.map_err(|e| format!("mcp stopped: {e}"))?;
+        Ok(())
+    }.await;
+    tokio::task::spawn_blocking(move || streams.shutdown()).await.map_err(|e| format!("stream cleanup: {e}"))?;
+    result
 }
