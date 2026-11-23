@@ -41,7 +41,7 @@ Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio ser
 | `stream_start` | Launch a program by passing its executable and arguments as `argv`. Returns a session ID, sequence number, and initial screen. |
 | `stream_read` | Pass the session ID and the last `seq` as `after_seq` to get a change. Omit `after_seq` for the complete current screen. |
 | `stream_stop` | Close the session and terminate its program. |
-| `look` | Inspect a saved terminal screenshot. Supply `image_path`, `cols`, and `rows`. Request `image: true` for a numbered overlay. |
+| `inspect_screenshot` | Inspect a saved terminal screenshot. Supply `image_path`, `cols`, and `rows`. Request `image: true` for a numbered overlay. |
 
 ## Inspect a screenshot
 

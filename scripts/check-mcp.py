@@ -16,7 +16,7 @@ import threading
 import time
 
 
-TOOLS = {"look", "stream_start", "stream_read", "stream_stop"}
+TOOLS = {"inspect_screenshot", "stream_start", "stream_read", "stream_stop"}
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -152,14 +152,16 @@ def main():
             names = {tool["name"] for tool in listing["tools"]}
             assert names == TOOLS and len(listing["tools"]) == len(TOOLS), sorted(names)
             assert not listing.get("nextCursor"), "unexpected tools pagination"
-            look_schema = next(tool["inputSchema"] for tool in listing["tools"] if tool["name"] == "look")
+            look_schema = next(tool["inputSchema"] for tool in listing["tools"] if tool["name"] == "inspect_screenshot")
             assert {"image_path", "cols", "rows"} <= set(look_schema["required"]), look_schema
             assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
             check_stream(client)
             arguments = {"image_path": str(fixture), "cols": 100, "rows": 30, "image": True}
-            looked = client.request("tools/call", {"name": "look", "arguments": arguments})
+            looked = client.request("tools/call", {"name": "inspect_screenshot", "arguments": arguments})
             objects, size = check_vision(looked)
             assert objects == 45, f"fixture geometry changed: expected 45 objects, got {objects}"
+            alias = client.request("tools/call", {"name": "look", "arguments": arguments})
+            assert check_vision(alias) == (objects, size)
             legacy = client.request("tools/call", {"name": "tui_look", "arguments": arguments})
             assert check_vision(legacy) == (objects, size), "legacy alias changed vision output"
             assert legacy["structuredContent"]["objects"] == looked["structuredContent"]["objects"]
@@ -182,7 +184,7 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream, look + tui_look; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream, inspect_screenshot + compatibility aliases; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
 
 
