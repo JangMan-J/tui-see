@@ -20,19 +20,54 @@ pub fn run(
     cancelled: &AtomicBool,
     mut emit: impl FnMut(Value, &dyn Fn() -> Option<Value>) -> Result<(), String>,
 ) -> Result<(), String> {
+    run_with_input(
+        program,
+        cols,
+        rows,
+        cancelled,
+        |_| Ok(()),
+        |event, snapshot, _screen| emit(event, snapshot),
+    )
+}
+
+pub(crate) fn run_with_input(
+    program: &[String],
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+    on_ready: impl FnOnce(crate::tui_test::InputHandle) -> Result<(), String>,
+    mut emit: impl FnMut(
+        Value,
+        &dyn Fn() -> Option<Value>,
+        &crate::screen::Screen,
+    ) -> Result<(), String>,
+) -> Result<(), String> {
     validate(program, cols, rows)?;
     let mut tracker = crate::vision_stream::Tracker::new();
     let start = Instant::now();
     let now_ms = || start.elapsed().as_millis() as u64;
-    let capture = crate::tui_test::run(program, cols, rows, cancelled, |screen, source_ms| {
-        if let Some(screen) = screen {
-            tracker.ingest(screen, source_ms);
-        }
-        if let Some(event) = tracker.flush(now_ms()) {
-            emit(event, &|| tracker.snapshot())?;
-        }
-        Ok(())
-    });
+    let capture = crate::tui_test::run_with_input(
+        program,
+        cols,
+        rows,
+        cancelled,
+        on_ready,
+        |screen, source_ms| {
+            if let Some(screen) = screen {
+                tracker.ingest(screen, source_ms);
+            }
+            if let Some(event) = tracker.flush(now_ms()) {
+                emit(
+                    event,
+                    &|| tracker.snapshot(),
+                    tracker
+                        .delivered_screen()
+                        .expect("flushed tracker has a screen"),
+                )?;
+            }
+            Ok(())
+        },
+    );
     if let Some(deadline) = tracker.deadline_ms() {
         while now_ms() < deadline && !cancelled.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(
@@ -41,7 +76,13 @@ pub fn run(
         }
         if !cancelled.load(Ordering::Relaxed) {
             if let Some(event) = tracker.flush(now_ms()) {
-                emit(event, &|| tracker.snapshot())?;
+                emit(
+                    event,
+                    &|| tracker.snapshot(),
+                    tracker
+                        .delivered_screen()
+                        .expect("flushed tracker has a screen"),
+                )?;
             }
         }
     }

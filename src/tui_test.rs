@@ -8,18 +8,155 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::PathBuf,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
+/// Input authority for exactly one owned capture. Only its source can create it.
+#[derive(Clone)]
+pub(crate) struct InputHandle {
+    binary: PathBuf,
+    session: String,
+    enabled: Arc<Mutex<bool>>,
+}
+
+impl InputHandle {
+    /// Prevent future input, waiting for any input already being dispatched.
+    pub(crate) fn disable(&self) {
+        *self
+            .enabled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = false;
+    }
+
+    /// Dispatch exactly one operation, once. Success acknowledges dispatch; the
+    /// subsequent vision stream reports its visible effect. Click is (row, col).
+    pub(crate) fn dispatch(
+        &self,
+        key: Option<&str>,
+        text: Option<&str>,
+        click: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        if usize::from(key.is_some()) + usize::from(text.is_some()) + usize::from(click.is_some())
+            != 1
+        {
+            return Err("supply exactly one of key, text, or click".into());
+        }
+        let args = if let Some(key) = key {
+            validate_key(key)?;
+            vec!["key".into(), "press".into(), "--".into(), key.into()]
+        } else if let Some(text) = text {
+            if text.is_empty() || text.contains('\0') {
+                return Err("text must be nonempty and contain no NUL bytes".into());
+            }
+            vec!["type".into(), "--".into(), text.into()]
+        } else {
+            let (row, col) = click.unwrap();
+            vec![
+                "mouse".into(),
+                "click".into(),
+                col.to_string(),
+                row.to_string(),
+            ]
+        };
+        let enabled = self
+            .enabled
+            .lock()
+            .map_err(|_| "input session lock failed")?;
+        if !*enabled {
+            return Err("capture session is no longer accepting input".into());
+        }
+        if let Some((row, col)) = click {
+            let size = command(
+                &self.binary,
+                &self.session,
+                &["get".into(), "size".into()],
+                None,
+            )?;
+            let size = size.get("value").unwrap_or(&size);
+            let cols = size
+                .get("cols")
+                .and_then(Value::as_u64)
+                .ok_or("tui-test did not report viewport width")?;
+            let rows = size
+                .get("rows")
+                .and_then(Value::as_u64)
+                .ok_or("tui-test did not report viewport height")?;
+            if row as u64 >= rows || col as u64 >= cols {
+                return Err(format!(
+                    "click row {row}, col {col} is outside the {cols}x{rows} viewport"
+                ));
+            }
+        }
+        command(&self.binary, &self.session, &args, None).map(|_| ())
+    }
+}
+
+fn validate_key(token: &str) -> Result<(), String> {
+    let parts: Vec<_> = token.split('+').collect();
+    let (key, modifiers) = parts.split_last().ok_or("key must not be empty")?;
+    let lower = key.to_ascii_lowercase();
+    let named = matches!(
+        lower.as_str(),
+        "up" | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "insert"
+            | "delete"
+            | "backspace"
+            | "tab"
+            | "enter"
+            | "return"
+            | "space"
+            | "escape"
+            | "esc"
+    ) || lower
+        .strip_prefix('f')
+        .and_then(|n| n.parse::<u8>().ok())
+        .is_some_and(|n| (1..=12).contains(&n) && lower == format!("f{n}"));
+    if !named && !(key.chars().count() == 1 && key.chars().all(|c| !c.is_control())) {
+        return Err(format!(
+            "unknown key {key:?}; use a named key or one character, or send literal text"
+        ));
+    }
+    for modifier in modifiers {
+        if !matches!(
+            modifier.to_ascii_lowercase().as_str(),
+            "ctrl"
+                | "control"
+                | "alt"
+                | "option"
+                | "shift"
+                | "super"
+                | "command"
+                | "cmd"
+                | "win"
+                | "windows"
+                | "hyper"
+                | "meta"
+        ) {
+            return Err(format!("unknown key modifier {modifier:?}"));
+        }
+    }
+    Ok(())
+}
+
 struct Session {
     binary: PathBuf,
     name: String,
     directory: PathBuf,
     active: bool,
+    input_enabled: Arc<Mutex<bool>>,
 }
 
 impl Session {
@@ -59,76 +196,25 @@ impl Session {
             name,
             directory,
             active: false,
+            input_enabled: Arc::new(Mutex::new(false)),
         })
     }
 
     fn command(&self, args: &[String], cancelled: Option<&AtomicBool>) -> Result<Value, String> {
-        let mut child = Command::new(&self.binary)
-            .args(["--session", &self.name, "--json"])
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("start {}: {error}", self.binary.display()))?;
-        // Drain both pipes while waiting; even large state responses cannot block the child.
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let out = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let err = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).map(|_| bytes)
-        });
-        let started = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(error.to_string());
-                }
-            }
-            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
-                || started.elapsed() > Duration::from_secs(5)
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-                break Err("tui-test command cancelled or timed out".to_string());
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-        let stdout = out
-            .join()
-            .map_err(|_| "tui-test stdout reader failed")?
-            .map_err(|error| error.to_string())?;
-        let stderr = err
-            .join()
-            .map_err(|_| "tui-test stderr reader failed")?
-            .map_err(|error| error.to_string())?;
-        let status = status?;
-        if !status.success() {
-            return Err(format!(
-                "tui-test {} failed: {}{}",
-                args.first().map(String::as_str).unwrap_or(""),
-                String::from_utf8_lossy(&stdout),
-                String::from_utf8_lossy(&stderr)
-            ));
+        command(&self.binary, &self.name, args, cancelled)
+    }
+
+    fn input_handle(&self) -> InputHandle {
+        InputHandle {
+            binary: self.binary.clone(),
+            session: self.name.clone(),
+            enabled: self.input_enabled.clone(),
         }
-        let response: Value = serde_json::from_slice(&stdout)
-            .map_err(|error| format!("invalid tui-test response: {error}"))?;
-        if response.get("ok").and_then(Value::as_bool) == Some(false) {
-            return Err(format!("tui-test failed: {response}"));
-        }
-        Ok(response.get("data").cloned().unwrap_or(response))
     }
 
     fn close(&mut self) -> Result<(), String> {
         if self.active {
+            self.input_handle().disable();
             self.command(&["close".into()], None)?;
             self.active = false;
             // tui-test leaves these pointers/locks after closing. This globally unique
@@ -156,6 +242,76 @@ impl Drop for Session {
         let _ = self.close();
         let _ = fs::remove_dir_all(&self.directory);
     }
+}
+
+fn command(
+    binary: &std::path::Path,
+    session: &str,
+    args: &[String],
+    cancelled: Option<&AtomicBool>,
+) -> Result<Value, String> {
+    let mut child = Command::new(binary)
+        .args(["--session", session, "--json"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("start {}: {error}", binary.display()))?;
+    // Drain both pipes while waiting; even large state responses cannot block the child.
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let out = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let err = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(error.to_string());
+            }
+        }
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || started.elapsed() > Duration::from_secs(5)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err("tui-test command cancelled or timed out".to_string());
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let stdout = out
+        .join()
+        .map_err(|_| "tui-test stdout reader failed")?
+        .map_err(|error| error.to_string())?;
+    let stderr = err
+        .join()
+        .map_err(|_| "tui-test stderr reader failed")?
+        .map_err(|error| error.to_string())?;
+    let status = status?;
+    if !status.success() {
+        return Err(format!(
+            "tui-test {} failed: {}{}",
+            args.first().map(String::as_str).unwrap_or(""),
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        ));
+    }
+    let response: Value = serde_json::from_slice(&stdout)
+        .map_err(|error| format!("invalid tui-test response: {error}"))?;
+    if response.get("ok").and_then(Value::as_bool) == Some(false) {
+        return Err(format!("tui-test failed: {response}"));
+    }
+    Ok(response.get("data").cloned().unwrap_or(response))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -497,11 +653,12 @@ fn validate_size(cols: u16, rows: u16) -> Result<(), String> {
 
 /// Run an argv in an owned terminal and stream its output, including idle clock ticks.
 /// The automatic recorder is installed before the child starts, so startup output is retained.
-pub fn run(
+pub(crate) fn run_with_input(
     program: &[String],
     cols: u16,
     rows: u16,
     cancelled: &AtomicBool,
+    on_ready: impl FnOnce(InputHandle) -> Result<(), String>,
     mut on_tick: impl FnMut(Option<Screen>, u64) -> Result<(), String>,
 ) -> Result<(), String> {
     if program.is_empty() {
@@ -539,6 +696,14 @@ pub fn run(
             .ok_or("tui-test did not return a live recording path")?;
         let mut file =
             File::open(path).map_err(|error| format!("open tui-test recording: {error}"))?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        *session
+            .input_enabled
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = true;
+        on_ready(session.input_handle())?;
         let mut cast = Cast::new(cols, rows);
         let mut next_state = Instant::now();
         loop {
@@ -589,6 +754,102 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_validates_named_keys_and_revokes_all_clones() {
+        for key in ["Up", "Ctrl+C", "Shift+Tab", "F12", "a", "Alt+界"] {
+            validate_key(key).unwrap();
+        }
+        for key in [
+            "",
+            "UnknownNamedKey",
+            "F01",
+            "F13",
+            "Bogus+Up",
+            "Ctrl+",
+            "\n",
+        ] {
+            assert!(validate_key(key).is_err(), "accepted {key:?}");
+        }
+        let input = InputHandle {
+            binary: "not-an-executable".into(),
+            session: "test".into(),
+            enabled: Arc::new(Mutex::new(true)),
+        };
+        let clone = input.clone();
+        assert!(input.dispatch(None, None, None).is_err());
+        assert!(input.dispatch(Some("Enter"), Some("text"), None).is_err());
+        assert!(input.dispatch(None, Some(""), None).is_err());
+        input.disable();
+        assert!(
+            clone
+                .dispatch(Some("Enter"), None, None)
+                .unwrap_err()
+                .contains("no longer accepting")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed tui-test and python3; owns and closes its session"]
+    fn live_input_delivers_literal_text_key_and_zero_based_mouse() {
+        use std::cell::RefCell;
+        let cancelled = AtomicBool::new(false);
+        let handle = RefCell::new(None::<InputHandle>);
+        let mut sent = false;
+        let mut observed = String::new();
+        let script = r#"import os,tty
+tty.setraw(0)
+os.write(1,b'\x1b[?1000h\x1b[?1006hREADY\r\n')
+data=b''
+while True:
+ data+=os.read(0,1024)
+ if b'literal;$(x)' in data and b'\r' in data and b'\x1b[<0;5;3M' in data and b'\x1b[<0;5;3m' in data:
+  os.write(1,b'TEXT_OK KEY_OK MOUSE_OK\r\n')
+  break
+"#;
+        run_with_input(
+            &["python3".into(), "-u".into(), "-c".into(), script.into()],
+            60,
+            10,
+            &cancelled,
+            |input| {
+                *handle.borrow_mut() = Some(input);
+                Ok(())
+            },
+            |screen, ms| {
+                if ms > 3000 {
+                    cancelled.store(true, Ordering::Relaxed);
+                }
+                if let Some(screen) = screen {
+                    observed = (0..screen.rows)
+                        .map(|row| screen.text(row, 0, screen.cols - 1))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !sent && observed.contains("READY") {
+                        let input = handle.borrow();
+                        let input = input.as_ref().unwrap();
+                        assert!(input.dispatch(Some("UnknownNamedKey"), None, None).is_err());
+                        assert!(input.dispatch(None, None, Some((10, 0))).is_err());
+                        input.dispatch(None, Some("literal;$(x)"), None)?;
+                        input.dispatch(Some("Enter"), None, None)?;
+                        input.dispatch(None, None, Some((2, 4)))?;
+                        sent = true;
+                    }
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(observed.contains("TEXT_OK KEY_OK MOUSE_OK"), "{observed}");
+        assert!(
+            handle
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .dispatch(Some("Enter"), None, None)
+                .is_err()
+        );
+    }
 
     #[test]
     fn cast_preserves_split_ansi_and_resize() {

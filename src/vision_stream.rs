@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::eye::SubWindowTracker;
 use crate::screen::{Cell, Rgb, Screen};
@@ -182,6 +182,11 @@ impl Tracker {
                 .as_ref()
                 .map_or(0, |d| d.at_ms.saturating_add(MIN_DELIVERY_MS)),
         )
+    }
+
+    /// The exact viewport represented by the latest delivery, excluding pending input.
+    pub fn delivered_screen(&self) -> Option<&Screen> {
+        self.delivered.as_ref().map(|delivered| &delivered.screen)
     }
 
     /// Standalone reconstruction of the last delivered state, never newer pending input.
@@ -501,8 +506,10 @@ mod tests {
         assert!(tracker.flush(1).is_none());
         tracker.ingest(screen("C", 10, 1), 30_000);
         assert!(tracker.flush(199).is_none());
+        assert_eq!(tracker.delivered_screen().unwrap().at(0, 0).ch, "A");
         assert_eq!(tracker.deadline_ms(), Some(200));
         let next = tracker.flush(200).unwrap();
+        assert_eq!(tracker.delivered_screen().unwrap().at(0, 0).ch, "C");
         assert_eq!(next["observed_at_ms"], 30_000);
         assert_eq!(next["t_ms"], 200);
         assert_eq!(next["motion"]["window_dt_ms"], 20_000);

@@ -1,4 +1,4 @@
-//! `look`: read a screenshot, return numbered objects as text and JSON, and the overlay image.
+//! Numbered objects, lettered zones, and optional overlays from terminal cells or a screenshot.
 
 use std::fmt::Write as _;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -44,7 +44,7 @@ pub fn parse_zones(s: &str) -> Result<(usize, usize), String> {
     let bad = || format!("zones must look like 3x4 (rows x cols, at most 26 zones); got {s:?}");
     let (r, c) = s.split_once(['x', 'X']).ok_or_else(bad)?;
     let (r, c): (usize, usize) = (r.trim().parse().map_err(|_| bad())?, c.trim().parse().map_err(|_| bad())?);
-    if r == 0 || c == 0 || r * c > 26 {
+    if r == 0 || c == 0 || r.checked_mul(c).is_none_or(|n| n > 26) {
         return Err(bad());
     }
     Ok((r, c))
@@ -81,52 +81,62 @@ fn prune(dir: &Path, keep: usize) {
 }
 
 pub fn look(opts: &Options) -> Result<Look, String> {
-    let fonts = fonts()?;
-    let viewport;
-    let (source_line, cols, rows, objs, screen_img, cursor, hash) = match &opts.source {
-        Source::Image { path, cols, rows, viewport: given } => {
-            let img = image::open(path).map_err(|e| format!("cannot read image {}: {e}", path.display()))?.to_rgb8();
-            let v = match given {
-                Some(s) => grid::parse(s, *cols, *rows)?,
-                None => grid::detect(&img, *cols, *rows),
-            };
-            let img = grid::crop(&img, &v, *cols, *rows)?;
-            viewport = Some(v);
-            let (f, img) = Features::from_image(&img, *cols, *rows)?;
-            let zones = Zones::new(opts.zones.0, opts.zones.1, *rows, *cols);
-            let objs = shapes::annotate(shapes::assemble(&f), &zones);
-            let mut h = DefaultHasher::new();
-            img.as_raw().hash(&mut h);
-            let line = format!("image {} · {} · shapes only, no text (a screenshot carries no characters)", path.display(), v.describe(*cols, *rows));
-            (line, *cols, *rows, objs, img, None, h.finish())
-        }
+    let Source::Image { path, cols, rows, viewport: given } = &opts.source;
+    let (cols, rows) = (*cols, *rows);
+    let img = image::open(path).map_err(|e| format!("cannot read image {}: {e}", path.display()))?.to_rgb8();
+    let viewport = match given {
+        Some(s) => grid::parse(s, cols, rows)?,
+        None => grid::detect(&img, cols, rows),
     };
+    let img = grid::crop(&img, &viewport, cols, rows)?;
+    let (features, img) = Features::from_image(&img, cols, rows)?;
     let zones = Zones::new(opts.zones.0, opts.zones.1, rows, cols);
+    let objs = shapes::annotate(shapes::assemble(&features), &zones);
+    let mut hash = DefaultHasher::new();
+    img.as_raw().hash(&mut hash);
+    let source = format!("image {} · {} · shapes only, no text (a screenshot carries no characters)", path.display(), viewport.describe(cols, rows));
+    finish(&source, cols, rows, None, Some(viewport), zones, objs, opts.max_objects, hash.finish(), opts.overlay.then_some(img))
+}
+
+pub fn inspect_screen(screen: &Screen, source: &str, zones: (usize, usize), max_objects: usize, overlay: bool) -> Result<Look, String> {
+    let zones = Zones::new(zones.0, zones.1, screen.rows, screen.cols);
+    let objs = screen_objects(screen, &zones);
+    let mut hash = DefaultHasher::new();
+    (screen.cols, screen.rows, screen.cursor, &screen.cells).hash(&mut hash);
+    let img = if overlay { Some(render::render_screen(screen, fonts()?)) } else { None };
+    finish(source, screen.cols, screen.rows, screen.cursor, None, zones, objs, max_objects, hash.finish(), img)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish(source: &str, cols: usize, rows: usize, cursor: Option<(usize, usize)>, viewport: Option<grid::Viewport>,
+          zones: Zones, objs: Vec<Obj>, max_objects: usize, hash: u64, image: Option<image::RgbImage>) -> Result<Look, String> {
+    let reported = &objs[..objs.len().min(max_objects)];
     let snapshot = format!("{:08x}", hash as u32);
     let mut png = Vec::new();
     let mut path = None;
-    if opts.overlay {
-        let overlay = render::overlay(&screen_img, cols, rows, &objs, &zones, fonts);
+    if let Some(img) = image {
+        let overlay = render::overlay(&img, cols, rows, reported, &zones, fonts()?);
         overlay.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).map_err(|e| format!("cannot encode overlay: {e}"))?;
         let dir = out_dir();
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-        let p = dir.join(format!("{snapshot}.png"));
+        let p = dir.join(format!("{snapshot}-{}x{}-{}.png", zones.rows, zones.cols, reported.len()));
         std::fs::write(&p, &png).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
         prune(&dir, 32);
         path = Some(p);
     }
 
-    let text = format_text(&source_line, cols, rows, cursor, &snapshot, &zones, &objs, opts.max_objects, path.as_deref());
+    let text = format_text(source, cols, rows, cursor, &snapshot, &zones, &objs, max_objects, path.as_deref());
     let mut json = json!({
         "version": 1,
-        "source": source_line,
+        "source": source,
         "cols": cols,
         "rows": rows,
         "cursor": cursor,
         "snapshot": snapshot,
         "zones": { "rows": zones.rows, "cols": zones.cols, "row_edges": zones.row_edges, "col_edges": zones.col_edges },
         "viewport": viewport,
-        "objects": objs,
+        "total_objects": objs.len(),
+        "objects": reported,
     });
     if let Some(p) = &path {
         json["overlay"] = json!(p);

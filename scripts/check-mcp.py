@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import struct
 import subprocess
@@ -16,7 +17,7 @@ import threading
 import time
 
 
-TOOLS = {"inspect_screenshot", "stream_start", "stream_read", "stream_stop"}
+TOOLS = {"inspect_screen", "stream_start", "stream_read", "stream_input", "stream_stop"}
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -70,31 +71,160 @@ class Client:
             return message["result"]
 
 
+def call_tool(client, name, **arguments):
+    response = client.request("tools/call", {"name": name, "arguments": arguments})
+    assert not response.get("isError", False), response
+    return response
+
+
+def apply_update(update, previous=None):
+    """Decode the public reversible wire format, including cell widths and styles."""
+    cols, rows = update["cols"], update["rows"]
+    if update["type"] == "keyframe":
+        glyph, width, style = update["fill"]
+        cells = [(glyph, width, update["styles"][style])] * (cols * rows)
+    else:
+        assert previous and update["base_seq"] == previous["seq"], update
+        assert (cols, rows) == (previous["cols"], previous["rows"]), update
+        cells = previous["cells"].copy()
+    for run in update["runs"]:
+        if "text" in run:
+            glyphs = list(run["text"])
+        elif "glyphs" in run:
+            glyphs = run["glyphs"]
+        else:
+            glyphs = [run["repeat"]] * run["len"]
+        start = run["row"] * cols + run["col"]
+        for offset, glyph in enumerate(glyphs):
+            cells[start + offset] = (glyph, run.get("width", 1), update["styles"][run["style"]])
+    return {"cols": cols, "rows": rows, "cells": cells,
+            "cursor": update["cursor"], "seq": update["seq"]}
+
+
+def screen_text(screen):
+    return "\n".join("".join(glyph or " " for glyph, width, _ in
+                              screen["cells"][row * screen["cols"]:(row + 1) * screen["cols"]]
+                              if width != 0) for row in range(screen["rows"]))
+
+
+def png_size(result):
+    images = [item for item in result["content"] if item["type"] == "image"]
+    assert len(images) == 1 and images[0]["mimeType"] == "image/png", "missing PNG overlay"
+    png = base64.b64decode(images[0]["data"], validate=True)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and png[12:16] == b"IHDR", "invalid PNG"
+    width, height = struct.unpack(">II", png[16:24])
+    assert width > 0 and height > 0, "empty PNG"
+    return width, height
+
+
 def check_stream(client):
     def call(name, **arguments):
-        response = client.request("tools/call", {"name": name, "arguments": arguments})
-        assert not response.get("isError", False), response
-        return response["structuredContent"]
+        return call_tool(client, name, **arguments)["structuredContent"]
 
-    # The target changes one styled cell and stays alive for explicit cleanup.
-    target = "import sys,time;print('screen baseline',flush=True);time.sleep(.5);sys.stdout.write('\\x1b[1;1H\\x1b[31mR');sys.stdout.flush();time.sleep(10)"
-    first = call("stream_start", argv=[sys.executable, "-c", target], cols=40, rows=8)
+    # The raw target exposes exactly which bytes reached its own PTY. Mouse
+    # reporting lets the same check verify zero-based click conversion.
+    target = r"""
+import os, tty
+
+tty.setraw(0)
+os.write(1, ("\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H"
+             "┌──────┐\r\n│READY │\r\n└──────┘"
+             "\x1b[5;1HRECEIVED 0 ").encode())
+received = b""
+while True:
+    chunk = os.read(0, 4096)
+    if not chunk:
+        break
+    received += chunk
+    if chunk == b"~":
+        continue
+    os.write(1, ("\x1b[5;1H\x1b[2KRECEIVED " + str(len(received)) + " " + received.hex()).encode())
+"""
+    first = call("stream_start", argv=[sys.executable, "-c", target], cols=120, rows=8)
     session_id = first["session_id"]
+    screen = apply_update(first["update"])
     try:
         assert first["update"]["type"] == "keyframe", first
-        seq = first["seq"]
-        for _ in range(5):
-            result = call("stream_read", session_id=session_id, after_seq=seq, timeout_ms=2000)
-            assert result["update"], result
-            seq = result["seq"]
-            if result["update"]["type"] == "delta":
+        for _ in range(6):
+            if "READY" in screen_text(screen):
                 break
+            result = call("stream_read", session_id=session_id, after_seq=screen["seq"], timeout_ms=2000)
+            assert result["update"], result
+            screen = apply_update(result["update"], screen)
         else:
-            raise AssertionError("expected a sparse screen change")
-        baseline = call("stream_read", session_id=session_id, timeout_ms=0)
-        assert baseline["update"]["type"] == "keyframe" and baseline["seq"] == seq, baseline
+            raise AssertionError("raw input fixture never became ready")
+
+        inspected = call_tool(client, "inspect_screen", session_id=session_id)
+        data = inspected["structuredContent"]
+        assert data["session_id"] == session_id and data["seq"] == screen["seq"], data
+        assert not any(item["type"] == "image" for item in inspected["content"]), "overlay must be opt-in"
+        assert data["objects"] and all("id" in obj and "cells" in obj for obj in data["objects"]), data
+        assert any(obj["kind"] == "box" and obj["cells"] == [0, 0, 2, 7] for obj in data["objects"]), data
+        overlaid = call_tool(client, "inspect_screen", session_id=session_id, image=True)
+        assert overlaid["structuredContent"]["seq"] == screen["seq"], overlaid
+        png_size(overlaid)
+
+        def received_bytes():
+            match = re.search(r"RECEIVED (\d+) ([0-9a-f]*)", screen_text(screen))
+            assert match, screen_text(screen)
+            payload = bytes.fromhex(match.group(2))
+            assert len(payload) == int(match.group(1)), (match.groups(), payload)
+            return payload
+
+        def send_input(**arguments):
+            nonlocal screen
+            result = call("stream_input", session_id=session_id, after_seq=screen["seq"], timeout_ms=2000, **arguments)
+            assert result["dispatched"] and result["effect"] == "unverified", result
+            assert result["update"] and not result["timed_out"], result
+            screen = apply_update(result["update"], screen)
+            return result
+
+        first_input = send_input(key="Right")
+        assert first_input["update"]["type"] == "delta", first_input
+        arrow = received_bytes()
+        assert arrow in (b"\x1b[C", b"\x1bOC"), arrow
+        send_input(key="Right")  # Intentional second dispatch must not be deduplicated.
+        assert received_bytes() == arrow * 2
+        send_input(text="hi")
+        assert received_bytes() == arrow * 2 + b"hi"
+        prior = received_bytes()
+        send_input(click={"row": 2, "col": 3})
+        clicked = received_bytes()[len(prior):]
+        assert b"\x1b[<0;4;3M" in clicked, clicked
+        assert received_bytes().startswith(prior)
+
+        # Late readers recover a numbered baseline; duplicate reads do not replay
+        # visual updates or repeat any of the input actions.
+        resync = call("stream_read", session_id=session_id, after_seq=0, timeout_ms=0)
+        assert resync["resync"] and resync["update"]["type"] == "keyframe", resync
+        assert apply_update(resync["update"])["cells"] == screen["cells"]
+        duplicate = call("stream_read", session_id=session_id, after_seq=screen["seq"], timeout_ms=0)
+        assert duplicate["update"] is None and duplicate["timed_out"], duplicate
+
+        invalid = [
+            {}, {"key": "Right", "text": "bad"}, {"key": ""}, {"text": ""},
+            {"text": "\n"}, {"key": "DefinitelyNotAKey"},
+            {"click": {"row": 8, "col": 0}}, {"key": "Right", "after_seq": screen["seq"] + 100},
+        ]
+        for arguments in invalid:
+            result = client.request("tools/call", {"name": "stream_input", "arguments": {"session_id": session_id, **arguments}})
+            assert result.get("isError"), (arguments, result)
+        result = client.request("tools/call", {"name": "stream_input", "arguments": {"session_id": "missing-stream", "text": "bad"}})
+        assert result.get("isError"), result
+        unchanged = call("stream_read", session_id=session_id, after_seq=screen["seq"], timeout_ms=250)
+        assert unchanged["update"] is None, unchanged
+
+        # A dispatched input can have no visible effect. Its timeout must not
+        # cause an automatic retry; the next visible report proves one '~'.
+        prior = received_bytes()
+        quiet = call("stream_input", session_id=session_id, after_seq=screen["seq"], text="~", timeout_ms=250)
+        assert quiet["dispatched"] and quiet["timed_out"] and quiet["update"] is None, quiet
+        send_input(text="z")
+        assert received_bytes() == prior + b"~z", received_bytes()
     finally:
         assert call("stream_stop", session_id=session_id)["stopped"]
+    result = client.request("tools/call", {"name": "stream_input", "arguments": {"session_id": session_id, "key": "Right"}})
+    assert result.get("isError"), result
 
 
 def check_vision(result):
@@ -102,12 +232,7 @@ def check_vision(result):
     data = result["structuredContent"]
     assert (data["cols"], data["rows"]) == (100, 30), data
     assert isinstance(data["objects"], list) and data["objects"], "no geometric objects"
-    images = [item for item in result["content"] if item["type"] == "image"]
-    assert len(images) == 1 and images[0]["mimeType"] == "image/png", "missing PNG overlay"
-    png = base64.b64decode(images[0]["data"], validate=True)
-    assert png.startswith(b"\x89PNG\r\n\x1a\n") and png[12:16] == b"IHDR", "invalid PNG"
-    width, height = struct.unpack(">II", png[16:24])
-    assert width > 0 and height > 0, "empty PNG"
+    width, height = png_size(result)
     assert any(item["type"] == "text" and item.get("text") for item in result["content"])
     return len(data["objects"]), (width, height)
 
@@ -152,14 +277,16 @@ def main():
             names = {tool["name"] for tool in listing["tools"]}
             assert names == TOOLS and len(listing["tools"]) == len(TOOLS), sorted(names)
             assert not listing.get("nextCursor"), "unexpected tools pagination"
-            look_schema = next(tool["inputSchema"] for tool in listing["tools"] if tool["name"] == "inspect_screenshot")
-            assert {"image_path", "cols", "rows"} <= set(look_schema["required"]), look_schema
+            look_schema = next(tool["inputSchema"] for tool in listing["tools"] if tool["name"] == "inspect_screen")
+            assert {"session_id", "image_path", "cols", "rows"} <= set(look_schema["properties"]), look_schema
             assert not {"pane", "session"} & set(look_schema["properties"]), look_schema
             check_stream(client)
             arguments = {"image_path": str(fixture), "cols": 100, "rows": 30, "image": True}
-            looked = client.request("tools/call", {"name": "inspect_screenshot", "arguments": arguments})
+            looked = client.request("tools/call", {"name": "inspect_screen", "arguments": arguments})
             objects, size = check_vision(looked)
             assert objects == 45, f"fixture geometry changed: expected 45 objects, got {objects}"
+            screenshot_alias = client.request("tools/call", {"name": "inspect_screenshot", "arguments": arguments})
+            assert check_vision(screenshot_alias) == (objects, size)
             alias = client.request("tools/call", {"name": "look", "arguments": arguments})
             assert check_vision(alias) == (objects, size)
             legacy = client.request("tools/call", {"name": "tui_look", "arguments": arguments})
@@ -184,7 +311,7 @@ def main():
                     process.wait()
             client.reader.join(timeout=2)
             process.stdout.close()
-    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream, inspect_screenshot + compatibility aliases; "
+    print(f"PASS {binary}: --mcp, initialize, {len(TOOLS)} tools, owned tui-test stream/input/click/resync, live numbered shapes, inspect_screen + compatibility aliases; "
           f"Microsoft tui-test screenshot -> {objects} objects and {size[0]}x{size[1]} PNG")
 
 

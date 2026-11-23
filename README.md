@@ -1,6 +1,6 @@
 # Tuisee (`tuisee`)
 
-Tuisee gives an agent a changing terminal screen as positioned text, styles, and motion. Microsoft `tui-test` captures the program’s terminal output. Tuisee interprets that output in Rust and sends a baseline followed by compact updates. It can also locate and number shapes in a terminal screenshot.
+Tuisee lets an agent drive a terminal program with keys, text, and mouse clicks, and see the resulting changes as positioned text, styles, and motion. Microsoft `tui-test` captures the program’s terminal output. Tuisee interprets that output in Rust and sends a baseline followed by compact updates. It can also locate and number shapes in a terminal screenshot.
 
 ## Build and install
 
@@ -40,8 +40,13 @@ Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio ser
 |---|---|
 | `stream_start` | Launch a program by passing its executable and arguments as `argv`. Returns a session ID, sequence number, and initial screen. |
 | `stream_read` | Pass the session ID and the last `seq` as `after_seq` to get a change. Omit `after_seq` for the complete current screen. |
+| `stream_input` | Send one named key, literal text, or a cell click to the session. Pass your last `seq` as `after_seq` to receive a compact observation in the same call. |
 | `stream_stop` | Close the session and terminate its program. |
-| `inspect_screenshot` | Inspect a saved terminal screenshot. Supply `image_path`, `cols`, and `rows`. Request `image: true` for a numbered overlay. |
+| `inspect_screen` | Pass `session_id` to inspect a live grid, or `image_path`, `cols`, and `rows` for a screenshot. Returns numbered shapes, lettered zones, and cell bounds. Request `image: true` for the matching overlay. |
+
+For example, use `inspect_screen` with the session ID to locate a highlighted row. Save the returned `seq`, then call `stream_input` with that ID, `after_seq`, and `"key": "Down"`. Compare the returned update with the previous screen. Object numbers refer to a single inspection. For a mouse-aware program, use a shape’s center as `"click": {"row": 3, "col": 12}`. Cell coordinates start at zero.
+
+A successful input receipt means Tuisee dispatched the action once. The next visual change may also include animation or other background activity. If the input call times out waiting for a visible change, continue with `stream_read` to observe later output.
 
 ## Inspect a screenshot
 

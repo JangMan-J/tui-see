@@ -15,6 +15,7 @@ struct Frame {
     seq: u64,
     update: Value,
     baseline: Value,
+    screen: crate::screen::Screen,
 }
 
 #[derive(Default)]
@@ -26,6 +27,7 @@ struct State {
 
 struct Session {
     cancelled: AtomicBool,
+    input: Mutex<Option<crate::tui_test::InputHandle>>,
     state: Mutex<State>,
     changed: Condvar,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -35,13 +37,14 @@ impl Session {
     fn new() -> Self {
         Self {
             cancelled: AtomicBool::new(false),
+            input: Mutex::new(None),
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
             worker: Mutex::new(None),
         }
     }
 
-    fn publish(&self, update: Value, mut baseline: Value) -> Result<(), String> {
+    fn publish(&self, update: Value, mut baseline: Value, screen: &crate::screen::Screen) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("stream stopped".into());
         }
@@ -61,6 +64,7 @@ impl Session {
             seq,
             update,
             baseline,
+            screen: screen.clone(),
         });
         self.changed.notify_all();
         Ok(())
@@ -73,6 +77,70 @@ impl Session {
             state.error = result.err();
         }
         self.changed.notify_all();
+    }
+
+    fn enable_input(&self, handle: crate::tui_test::InputHandle) -> Result<(), String> {
+        let mut input = self.input.lock().unwrap();
+        if self.cancelled.load(Ordering::Acquire) {
+            handle.disable();
+            return Err("stream stopped".into());
+        }
+        *input = Some(handle);
+        Ok(())
+    }
+
+    fn input(
+        &self, id: &str, key: Option<&str>, text: Option<&str>, click: Option<(usize, usize)>,
+        after_seq: Option<u64>, timeout_ms: u64,
+    ) -> Result<Value, String> {
+        validate_input(key, text, click, timeout_ms)?;
+        let watermark;
+        {
+            // Input and stop share this lock; once cancellation is set no new dispatch can begin.
+            let input = self.input.lock().unwrap();
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err("stream stopped".into());
+            }
+            let handle = input.as_ref().ok_or("stream input is not available")?;
+            {
+                let state = self.state.lock().unwrap();
+                if state.ended {
+                    return Err("stream has ended".into());
+                }
+                let frame = state.latest.as_ref().ok_or("stream has no visual baseline")?;
+                watermark = frame.seq;
+                if after_seq.is_some_and(|seq| seq > watermark) {
+                    return Err(format!("after_seq exceeds the current sequence {watermark}"));
+                }
+                if let Some((row, col)) = click {
+                    let rows = frame.baseline["rows"].as_u64().ok_or("baseline has no row count")?;
+                    let cols = frame.baseline["cols"].as_u64().ok_or("baseline has no column count")?;
+                    if row as u64 >= rows || col as u64 >= cols {
+                        return Err(format!("click is outside the current {cols}x{rows} viewport"));
+                    }
+                }
+            }
+            handle.dispatch(key, text, click)
+                .map_err(|error| format!("input dispatch failed; delivery is unverified and was not retried: {error}"))?;
+        }
+        self.input_receipt(id, watermark, after_seq, timeout_ms)
+    }
+
+    fn input_receipt(&self, id: &str, watermark: u64, after_seq: Option<u64>, timeout_ms: u64) -> Result<Value, String> {
+        // Observe after the pre-dispatch watermark; another producer event may be unrelated to input.
+        let mut receipt = self.read(id, Some(watermark), Duration::from_millis(timeout_ms))?;
+        if after_seq != Some(watermark) {
+            // A consumer without the pre-dispatch screen cannot apply a delta based on that screen.
+            // Even on timeout, do not advance its cursor without supplying the corresponding grid.
+            let timed_out = receipt["timed_out"].clone();
+            receipt = self.read(id, None, Duration::ZERO)?;
+            receipt["resync"] = json!(after_seq.is_some());
+            receipt["timed_out"] = timed_out;
+        }
+        receipt["dispatched"] = json!(true);
+        receipt["watermark_seq"] = json!(watermark);
+        receipt["effect"] = json!("unverified");
+        Ok(receipt)
     }
 
     fn read(&self, id: &str, after_seq: Option<u64>, timeout: Duration) -> Result<Value, String> {
@@ -110,14 +178,38 @@ impl Session {
         }
     }
 
-    fn stop(&self) {
+    fn cancel(&self) {
+        let mut input = self.input.lock().unwrap();
+        if let Some(handle) = input.take() {
+            handle.disable();
+        }
         self.cancelled.store(true, Ordering::Release);
         self.changed.notify_all();
+    }
+
+    fn stop(&self) {
+        self.cancel();
         if let Some(worker) = self.worker.lock().unwrap().take() {
             let _ = worker.join();
         }
         self.finish(Ok(()));
     }
+}
+
+fn validate_input(key: Option<&str>, text: Option<&str>, click: Option<(usize, usize)>, timeout_ms: u64) -> Result<(), String> {
+    if usize::from(key.is_some()) + usize::from(text.is_some()) + usize::from(click.is_some()) != 1 {
+        return Err("supply exactly one of key, text, or click".into());
+    }
+    if key.is_some_and(|key| key.trim().is_empty() || key.len() > 128 || key.chars().any(char::is_control)) {
+        return Err("key must be a nonempty key name of at most 128 bytes, without control characters".into());
+    }
+    if text.is_some_and(|text| text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control)) {
+        return Err("text must contain 1..4096 bytes without control characters; use key for Enter, Tab, or Escape".into());
+    }
+    if timeout_ms > 10_000 {
+        return Err("timeout_ms must be between 0 and 10000".into());
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -148,14 +240,15 @@ impl Sessions {
         let producer = session.clone();
         let worker = std::thread::Builder::new().name(id.clone()).spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::stream::run(
+                crate::stream::run_with_input(
                     &argv,
                     cols,
                     rows,
                     &producer.cancelled,
-                    |update, snapshot| {
+                    |handle| producer.enable_input(handle),
+                    |update, snapshot, screen| {
                         let baseline = snapshot().ok_or("stream has no current baseline")?;
-                        producer.publish(update, baseline)
+                        producer.publish(update, baseline, screen)
                     },
                 )
             }))
@@ -199,6 +292,22 @@ impl Sessions {
         session.read(id, after_seq, Duration::from_millis(timeout_ms))
     }
 
+    pub fn input(
+        &self, id: &str, key: Option<&str>, text: Option<&str>, click: Option<(usize, usize)>,
+        after_seq: Option<u64>, timeout_ms: u64,
+    ) -> Result<Value, String> {
+        validate_input(key, text, click, timeout_ms)?;
+        let session = self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| format!("unknown stream {id}"))?;
+        session.input(id, key, text, click, after_seq, timeout_ms)
+    }
+
+    pub fn snapshot_screen(&self, id: &str) -> Result<(crate::screen::Screen, u64), String> {
+        let session = self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| format!("unknown stream {id}"))?;
+        let state = session.state.lock().unwrap();
+        let frame = state.latest.as_ref().ok_or("stream has no visual baseline")?;
+        Ok((frame.screen.clone(), frame.seq))
+    }
+
     pub fn stop(&self, id: &str) -> Result<Value, String> {
         let session = self
             .sessions
@@ -218,8 +327,7 @@ impl Sessions {
         };
         // Cancel every producer before joining any, so shutdown time does not multiply with count.
         for session in &sessions {
-            session.cancelled.store(true, Ordering::Release);
-            session.changed.notify_all();
+            session.cancel();
         }
         for session in sessions {
             session.stop();
@@ -242,6 +350,7 @@ mod tests {
             .publish(
                 json!({"seq": seq, "type": "delta", "changed": seq}),
                 json!({"type": "keyframe", "cells": [seq]}),
+                &crate::screen::Screen::from_ansi_rows(&seq.to_string(), 10, 1),
             )
             .unwrap();
     }
@@ -307,5 +416,71 @@ mod tests {
             .insert("test".into(), session);
         drop(sessions);
         assert!(reaped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn input_validation_requires_one_bounded_explicit_action() {
+        assert!(validate_input(None, None, None, 500).is_err());
+        assert!(validate_input(Some("Right"), Some("x"), None, 500).is_err());
+        assert!(validate_input(Some("Right"), None, Some((0, 0)), 500).is_err());
+        assert!(validate_input(None, Some("x"), Some((0, 0)), 500).is_err());
+        for key in ["", " ", "\n", "\x1b"] {
+            assert!(validate_input(Some(key), None, None, 500).is_err());
+        }
+        for text in ["", "line\n", "\0", "\x1b[31m"] {
+            assert!(validate_input(None, Some(text), None, 500).is_err());
+        }
+        assert!(validate_input(None, Some(&"x".repeat(4097)), None, 500).is_err());
+        assert!(validate_input(Some("Right"), None, None, 10001).is_err());
+        assert!(validate_input(Some("Ctrl+c"), None, None, 0).is_ok());
+        assert!(validate_input(None, Some("literal words"), None, 500).is_ok());
+        assert!(validate_input(None, None, Some((0, 0)), 10000).is_ok());
+    }
+
+    #[test]
+    fn input_timeout_never_advances_an_unknown_or_stale_screen_without_its_baseline() {
+        let session = Session::new();
+        publish(&session, 3);
+        let current = session.input_receipt("test", 3, Some(3), 0).unwrap();
+        assert_eq!(current["dispatched"], true);
+        assert_eq!(current["watermark_seq"], 3);
+        assert_eq!(current["effect"], "unverified");
+        assert_eq!(current["timed_out"], true);
+        assert_eq!(current["seq"], 3);
+        assert!(current["update"].is_null());
+        for cursor in [None, Some(1)] {
+            let receipt = session.input_receipt("test", 3, cursor, 0).unwrap();
+            assert_eq!(receipt["dispatched"], true);
+            assert_eq!(receipt["seq"], 3);
+            assert_eq!(receipt["timed_out"], true);
+            assert_eq!(receipt["baseline"], true);
+            assert_eq!(receipt["resync"], cursor.is_some());
+            assert_eq!(receipt["update"]["seq"], 3);
+            assert_eq!(receipt["update"]["cells"], json!([3]));
+        }
+        publish(&session, 4);
+        let next = session.input_receipt("test", 3, Some(3), 0).unwrap();
+        assert_eq!(next["update"]["type"], "delta");
+        assert_eq!(next["timed_out"], false);
+        let stale = session.input_receipt("test", 3, Some(1), 0).unwrap();
+        assert_eq!(stale["update"]["type"], "keyframe");
+        assert_eq!(stale["resync"], true);
+    }
+
+    #[test]
+    fn retained_screen_and_sequence_are_an_atomic_inspection_snapshot() {
+        let sessions = Sessions::default();
+        let session = Arc::new(Session::new());
+        publish(&session, 7);
+        sessions.sessions.lock().unwrap().insert("test".into(), session.clone());
+        let (screen, seq) = sessions.snapshot_screen("test").unwrap();
+        publish(&session, 8);
+        assert_eq!(seq, 7);
+        assert_eq!(screen.at(0, 0).ch, "7");
+        assert_eq!(sessions.snapshot_screen("test").unwrap().1, 8);
+        sessions.stop("test").unwrap();
+        assert!(sessions.snapshot_screen("test").is_err());
+        assert!(sessions.input("test", Some("Right"), None, None, None, 0).is_err());
+        assert!(session.input("test", Some("Right"), None, None, None, 0).unwrap_err().contains("stopped"));
     }
 }
