@@ -71,6 +71,46 @@ pub struct InspectParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = inspect_source_schema)]
+pub struct DecideParams {
+    /// Live session handle. Omit for standalone pixel/capture inspection.
+    pub session_id: Option<String>,
+    /// Inspect the focused terminal window on this desktop. Set true and supply cols and rows.
+    pub active_window: Option<bool>,
+    /// Local read command that prints viewport rows. Supply executable and literal arguments, cols and rows.
+    pub capture_argv: Option<Vec<String>>,
+    /// Saved screenshot for inspection. Supply its path, cols and rows together.
+    pub image_path: Option<String>,
+    /// UTF-8 file of styled terminal rows. Supply cols and rows.
+    pub ansi_path: Option<String>,
+    /// Terminal width in cells. Omit for session_id.
+    pub cols: Option<usize>,
+    /// Terminal height in cells. Omit for session_id.
+    pub rows: Option<usize>,
+    /// Terminal area in pixels, "x,y,width,height".
+    pub viewport: Option<String>,
+    /// Zone grid "rowsxcols", at most 26 zones. Default "3x4".
+    pub zones: Option<String>,
+    /// Suspicious region: zone letter (e.g. "E") or inclusive cell rectangle [top,left,bottom,right].
+    pub region: Option<crate::region::Region>,
+    /// Optional peer comparison region: zone letter or inclusive cell rectangle [top,left,bottom,right].
+    pub compare_region: Option<crate::region::Region>,
+    /// Specific falsifiable UI anomaly claim to grade with the calibrated decider model.
+    pub claim: String,
+    /// Expected clean rendering or interaction behavior.
+    pub expected: Option<String>,
+    /// Preceding interaction sequence that produced this state.
+    pub interaction_trace: Option<String>,
+    /// Optional decider model override (defaults to liquid/d1.3-ultra).
+    pub model: Option<String>,
+    /// Optional decider endpoint URL or "local" (http://127.0.0.1:8080/v1/chat/completions).
+    pub endpoint: Option<String>,
+    /// Optional directory where evidence bundles are stored.
+    pub bundle_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct InspectAnsiParams {
     /// Live session handle.
     pub session_id: String,
@@ -83,7 +123,7 @@ pub struct InspectAnsiParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StreamAttachParams {
-    /// Existing tui-test session name from stream_list.external_sessions.
+    /// External session name from stream_list.external_sessions (e.g. a tui-test session or zellij:<session>:<pane>).
     pub name: String,
     /// Optional zone letter or inclusive absolute cell rectangle [top,left,bottom,right].
     pub region: Option<crate::region::Region>,
@@ -161,6 +201,19 @@ pub struct StreamInputParams {
 pub struct StreamStopParams {
     /// Live session handle.
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GridParams {
+    /// Live session handle.
+    pub session_id: String,
+    /// Zone letter or inclusive absolute cell rectangle [top,left,bottom,right]. Omit for the full screen.
+    pub region: Option<crate::region::Region>,
+    /// Letter grid in rows x columns, e.g. "4x6". Default "3x4". Maximum 26 zones.
+    pub zones: Option<String>,
+    /// Include stationary, unchanged non-chip markers (verbose on text-heavy screens). Default false.
+    pub include_idle_markers: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -279,32 +332,15 @@ fn fail(msg: String) -> Result<CallToolResult, rmcp::ErrorData> {
 }
 
 fn stream_result(value: serde_json::Value) -> CallToolResult {
-    let id = value["session_id"].as_str().unwrap_or("unknown");
-    let summary = if value["detached"] == true {
-        format!("Detached {id}. The external terminal stays under its original owner's control.")
-    } else if value["stopped"] == true {
-        format!("Stream {id} stopped.")
-    } else if value["dispatched"] == true {
-        format!("Stream {id}: input dispatched once; seq={}, timed_out={}, effect unverified. Visual data is in structuredContent.", value["seq"], value["timed_out"])
-    } else {
-        format!("Stream {id}: seq={}, baseline={}, resync={}, ended={}, timed_out={}. Visual data is in structuredContent.",
-            value["seq"], value["baseline"], value["resync"], value["ended"], value["timed_out"])
-    };
-    let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
+    let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
     result.structured_content = Some(value);
     result
 }
 
 fn control_result(value: serde_json::Value) -> CallToolResult {
-    let id = value["session_id"].as_str().unwrap_or("unknown");
-    let summary = if let Some(stage) = value["stage"].as_str() {
-        format!("Session {id}: {stage}; reason={}, status={}. Details are in structuredContent.", value["reason"], value["status"])
-    } else if value.get("matched").is_some() {
-        format!("Session {id}: matched={}, timed_out={}. Details are in structuredContent.", value["matched"],value["timed_out"])
-    } else {
-        format!("Session {id}: source revision {}, age {} ms. Geometry and motion are in structuredContent.",value["source_revision"],value["source_age_ms"])
-    };
-    let content = vec![ContentBlock::text(summary)];
+    let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
+    let content = vec![ContentBlock::text(text)];
     let mut result = if value["stage"] == "refused" || value["reason"].is_string() {
         CallToolResult::error(content)
     } else { CallToolResult::success(content) };
@@ -333,7 +369,10 @@ impl Server {
     #[tool(description = "List live handles and external terminals available to attach.", annotations(read_only_hint = true, open_world_hint = false))]
     async fn stream_list(&self) -> Result<CallToolResult, rmcp::ErrorData> {
         let mut value = self.streams.list();
-        let listed = tokio::task::spawn_blocking(crate::tui_test::list_sessions).await;
+        let (listed, zellij_panes) = tokio::join!(
+            tokio::task::spawn_blocking(crate::tui_test::list_sessions),
+            tokio::task::spawn_blocking(crate::zellij::list_panes),
+        );
         let mut external = Vec::new();
         match listed {
             Ok(Ok(native)) => {
@@ -346,10 +385,23 @@ impl Server {
             Ok(Err(error)) => value["discovery_error"] = error.into(),
             Err(error) => value["discovery_error"] = error.to_string().into(),
         }
-        let summary = format!("{} session handles, {} external terminals available to attach.",
-            value["sessions"].as_array().map_or(0, Vec::len), external.len());
+        let mut zellij_available = Vec::new();
+        if let Ok(panes) = zellij_panes {
+            for pane in panes {
+                let represented = value["sessions"].as_array().into_iter().flatten()
+                    .any(|handle| handle["ended"] != true && handle["native_name"].as_str() == Some(pane.name.as_str()));
+                if !represented {
+                    external.push(pane.name.clone());
+                    zellij_available.push(pane);
+                }
+            }
+        }
         value["external_sessions"] = serde_json::json!(external);
-        let mut result = CallToolResult::success(vec![ContentBlock::text(summary)]);
+        if !zellij_available.is_empty() {
+            value["zellij_panes"] = serde_json::json!(zellij_available);
+        }
+        let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
+        let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
         result.structured_content = Some(value);
         Ok(result)
     }
@@ -426,9 +478,10 @@ impl Server {
         }
     }
 
-    #[tool(description = "Read boxes, chips, cursor and marker velocities. source_revision counts captured frames.", annotations(read_only_hint = true, open_world_hint = false))]
-    async fn grid(&self, Parameters(p): Parameters<StreamStopParams>) -> Result<CallToolResult, rmcp::ErrorData> {
-        match self.streams.grid(&p.session_id) { Ok(value) => Ok(control_result(value)), Err(error) => fail(error) }
+    #[tool(description = "Read live boxes, chips, cursor and moving marker velocities. source_revision counts captured frames.", annotations(read_only_hint = true, open_world_hint = false))]
+    async fn grid(&self, Parameters(p): Parameters<GridParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let view = match view(p.region, p.zones.as_deref()) { Ok(view) => view, Err(error) => return fail(error) };
+        match self.streams.grid(&p.session_id, view.as_ref(), p.include_idle_markers.unwrap_or(false)) { Ok(value) => Ok(control_result(value)), Err(error) => fail(error) }
     }
 
     #[tool(description = "Wait for literal text, including transient matches between delivered frames.", annotations(read_only_hint = true, open_world_hint = false))]
@@ -567,6 +620,77 @@ impl Server {
         }
     }
 
+    #[tool(
+        description = "Crop clean regional captures (without overlay clutter) and grade a UI suspicion with liquid/d1.3-ultra. Saves a full evidence bundle.",
+        annotations(read_only_hint = false, open_world_hint = true)
+    )]
+    async fn decide(&self, Parameters(p): Parameters<DecideParams>) -> Result<CallToolResult, rmcp::ErrorData> {
+        let zones = match p.zones.as_deref().map(look::parse_zones).transpose() {
+            Ok(z) => z.unwrap_or(look::DEFAULT_ZONES),
+            Err(error) => return fail(error),
+        };
+        enum Target { Stream(String), Look(Source), AnsiFile(String, usize, usize) }
+        let source = (p.session_id, p.capture_argv, p.active_window, p.image_path, p.ansi_path);
+        let target = match (source, p.cols, p.rows, p.viewport) {
+            ((Some(id), None, None, None, None), None, None, None) => Target::Stream(id),
+            ((None, Some(argv), None, None, None), Some(cols), Some(rows), None) =>
+                Target::Look(Source::CaptureCommand { argv, cols, rows }),
+            ((None, None, Some(true), None, None), Some(cols), Some(rows), viewport) =>
+                Target::Look(Source::ActiveWindow { cols, rows, viewport }),
+            ((None, None, None, Some(path), None), Some(cols), Some(rows), viewport) if cols > 0 && rows > 0 =>
+                Target::Look(Source::Image { path: path.into(), cols, rows, viewport }),
+            ((None, None, None, None, Some(path)), Some(cols), Some(rows), None) =>
+                Target::AnsiFile(path, cols, rows),
+            _ => return fail("choose one source: session_id alone, or capture_argv, active_window=true, image_path or ansi_path with cols and rows.".into()),
+        };
+        let streams = self.streams.clone();
+        let input = crate::decide::DecideInput {
+            claim: p.claim,
+            expected: p.expected,
+            interaction_trace: p.interaction_trace,
+            region: p.region.clone(),
+            compare_region: p.compare_region,
+            zones,
+            model: p.model,
+            endpoint: p.endpoint,
+            bundle_dir: p.bundle_dir.map(std::path::PathBuf::from),
+        };
+        let region_for_look = p.region;
+        match tokio::task::spawn_blocking(move || {
+            let (canvas, looked) = match target {
+                Target::Stream(id) => {
+                    let (screen, seq) = streams.snapshot_screen(&id)?;
+                    let label = format!("stream {id} · seq {seq}");
+                    let canvas = crate::decide::capture_clean_screen(&screen, &label)?;
+                    let looked = look::inspect_screen_region(&screen, &label, zones, look::DEFAULT_MAX_OBJECTS, true, region_for_look.as_ref()).ok();
+                    (canvas, looked)
+                }
+                Target::AnsiFile(path, cols, rows) => {
+                    let screen = crate::screen::Screen::read_ansi_viewport(std::path::Path::new(&path), cols, rows)?;
+                    let label = format!("ANSI file {path}");
+                    let canvas = crate::decide::capture_clean_screen(&screen, &label)?;
+                    let looked = look::inspect_screen_region(&screen, &label, zones, look::DEFAULT_MAX_OBJECTS, true, region_for_look.as_ref()).ok();
+                    (canvas, looked)
+                }
+                Target::Look(source) => {
+                    let canvas = crate::decide::capture_clean_source(&source)?;
+                    let looked = look::look_region(&Options { source, zones, max_objects: look::DEFAULT_MAX_OBJECTS, overlay: true }, region_for_look.as_ref()).ok();
+                    (canvas, looked)
+                }
+            };
+            crate::decide::evaluate_canvas(&canvas, looked.as_ref(), &input)
+        }).await {
+            Ok(Ok(outcome)) => {
+                let text = crate::decide::format_outcome_text(&outcome);
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                result.structured_content = serde_json::to_value(&outcome).ok();
+                Ok(result)
+            }
+            Ok(Err(error)) => fail(error),
+            Err(error) => fail(format!("decide evaluation: {error}")),
+        }
+    }
+
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -574,7 +698,7 @@ impl ServerHandler for Server {
     fn get_info(&self) -> rmcp::model::ServerConfig {
         use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 
-        let server = Implementation::new("tuisee", env!("CARGO_PKG_VERSION")).with_description(concat!(
+        let server = Implementation::new("tui-see", env!("CARGO_PKG_VERSION")).with_description(concat!(
             "Inspect and drive terminal apps. Most tools require a live session_id. ",
             "inspect_screen also captures terminals directly. Coordinates are absolute, zero-based cells. ",
             "A keyframe replaces cells in its region. Keep the same region and zones while following deltas. ",
@@ -622,7 +746,7 @@ mod tests {
         let srv = Server::new();
         let mut names: Vec<String> = srv.tool_router.list_all().into_iter().map(|t| t.name.into_owned()).collect();
         names.sort();
-        assert_eq!(names, vec!["act_at", "delta", "grid", "guard", "inspect_ansi", "inspect_screen", "steer", "stream_attach", "stream_input", "stream_list", "stream_read", "stream_start", "stream_stop", "wait"]);
+        assert_eq!(names, vec!["act_at", "decide", "delta", "grid", "guard", "inspect_ansi", "inspect_screen", "steer", "stream_attach", "stream_input", "stream_read", "stream_list", "stream_start", "stream_stop", "wait"].into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
         assert!(srv.get_tool("tui_look").is_some());
         for removed in ["panes", "input", "tui_input", "tui_stream_start"] {
             assert!(srv.get_tool(removed).is_none(), "unexpected tool {removed}");

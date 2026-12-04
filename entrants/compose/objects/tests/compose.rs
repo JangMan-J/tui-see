@@ -4,8 +4,8 @@
 
 use objects::{compose, Config};
 use serde_json::{json, Value};
-use tuisee::screen::Screen;
-use tuisee::watch::engine::{check_keyframe, sig, Item};
+use tui_see::screen::Screen;
+use tui_trial::watch::engine::{check_keyframe, sig, Item};
 
 const THEME: &str = r##"{"fg": "#cccccc", "bg": "#1c1c1e"}"##;
 
@@ -21,7 +21,7 @@ fn cfg_h(history: &str) -> Config {
 
 fn frame(rows: &[&str], cols: usize) -> Value {
     let s = Screen::from_ansi_rows(&rows.join("\n"), cols, rows.len());
-    tuisee::frames::frame(&s, 0, 0, None, true)
+    tui_trial::frames::frame(&s, 0, 0, None, true)
 }
 
 /// A frame from literal cells (one default style); `objects` as given, or no field when `None`.

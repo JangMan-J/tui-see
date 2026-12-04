@@ -5,7 +5,6 @@ use serde_json::Value;
 use std::{
     fs::{self, File},
     io::{Read, Seek},
-    os::unix::fs::DirBuilderExt,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -20,14 +19,45 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// Input authority for exactly one capture. Only its source can create it.
 #[derive(Clone)]
+enum InputTransport {
+    InProcess(Arc<tui_test::Engine>),
+    External {
+        binary: PathBuf,
+        identity: (u64, Option<u64>),
+    },
+    Custom(
+        Arc<
+            dyn Fn(Option<&str>, Option<&str>, Option<(usize, usize)>) -> Result<(), String>
+                + Send
+                + Sync,
+        >,
+    ),
+}
+
+/// Input authority for exactly one capture. Only its source can create it.
+#[derive(Clone)]
 pub(crate) struct InputHandle {
-    binary: PathBuf,
+    transport: InputTransport,
     session: String,
     enabled: Arc<Mutex<bool>>,
-    identity: Option<(u64, Option<u64>)>,
 }
 
 impl InputHandle {
+    pub(crate) fn from_custom(
+        session: String,
+        dispatch_fn: Arc<
+            dyn Fn(Option<&str>, Option<&str>, Option<(usize, usize)>) -> Result<(), String>
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        Self {
+            transport: InputTransport::Custom(dispatch_fn),
+            session,
+            enabled: Arc::new(Mutex::new(true)),
+        }
+    }
+
     pub(crate) fn session_name(&self) -> &str {
         &self.session
     }
@@ -53,23 +83,13 @@ impl InputHandle {
         {
             return Err("supply exactly one of key, text, or click".into());
         }
-        let args = if let Some(key) = key {
+        if let Some(key) = key {
             validate_key(key)?;
-            vec!["key".into(), "press".into(), "--".into(), key.into()]
         } else if let Some(text) = text {
             if text.is_empty() || text.contains('\0') {
                 return Err("text must be nonempty and contain no NUL bytes".into());
             }
-            vec!["type".into(), "--".into(), text.into()]
-        } else {
-            let (row, col) = click.unwrap();
-            vec![
-                "mouse".into(),
-                "click".into(),
-                col.to_string(),
-                row.to_string(),
-            ]
-        };
+        }
         let enabled = self
             .enabled
             .lock()
@@ -77,40 +97,97 @@ impl InputHandle {
         if !*enabled {
             return Err("capture session is no longer accepting input".into());
         }
-        if let Some(identity) = self.identity {
-            if native_identity(&self.binary, &self.session, None)? != identity {
-                return Err(
-                    "attached session was replaced; attach the new session explicitly".into(),
-                );
+        match &self.transport {
+            InputTransport::InProcess(engine) => {
+                use tui_test::{
+                    KeyAction, MouseAction, MouseOptions, Operation, OperationResult,
+                };
+                if let Some((row, col)) = click {
+                    let size = match engine
+                        .execute(Operation::GetSize)
+                        .map_err(|error| format!("tui-test get size failed: {}", error.message))?
+                    {
+                        OperationResult::Size(size) => size,
+                        _ => return Err("tui-test did not report viewport size".into()),
+                    };
+                    if row >= usize::from(size.rows) || col >= usize::from(size.cols) {
+                        return Err(format!(
+                            "click row {row}, col {col} is outside the {}x{} viewport",
+                            size.cols, size.rows
+                        ));
+                    }
+                    engine
+                        .execute(Operation::Mouse {
+                            action: MouseAction::Click {
+                                x: Some(col as u16),
+                                y: Some(row as u16),
+                                on_text: None,
+                                options: MouseOptions::default(),
+                                clicks: 1,
+                            },
+                        })
+                        .map_err(|error| format!("tui-test mouse click failed: {}", error.message))?;
+                } else if let Some(key) = key {
+                    engine
+                        .execute(Operation::Key {
+                            keys: vec![key.into()],
+                            action: KeyAction::Press,
+                        })
+                        .map_err(|error| format!("tui-test key press failed: {}", error.message))?;
+                } else if let Some(text) = text {
+                    engine
+                        .execute(Operation::Write { data: text.into() })
+                        .map_err(|error| format!("tui-test write failed: {}", error.message))?;
+                }
+                Ok(())
             }
-        }
-        if let Some((row, col)) = click {
-            let size = command(
-                &self.binary,
-                &self.session,
-                &["get".into(), "size".into()],
-                None,
-            )?;
-            let size = size.get("value").unwrap_or(&size);
-            let cols = size
-                .get("cols")
-                .and_then(Value::as_u64)
-                .ok_or("tui-test did not report viewport width")?;
-            let rows = size
-                .get("rows")
-                .and_then(Value::as_u64)
-                .ok_or("tui-test did not report viewport height")?;
-            if row as u64 >= rows || col as u64 >= cols {
-                return Err(format!(
-                    "click row {row}, col {col} is outside the {cols}x{rows} viewport"
-                ));
+            InputTransport::External { binary, identity } => {
+                if native_identity(binary, &self.session, None)? != *identity {
+                    return Err(
+                        "attached session was replaced; attach the new session explicitly".into(),
+                    );
+                }
+                let args = if let Some(key) = key {
+                    vec!["key".into(), "press".into(), "--".into(), key.into()]
+                } else if let Some(text) = text {
+                    vec!["type".into(), "--".into(), text.into()]
+                } else {
+                    let (row, col) = click.unwrap();
+                    let size = command(
+                        binary,
+                        &self.session,
+                        &["get".into(), "size".into()],
+                        None,
+                    )?;
+                    let size = size.get("value").unwrap_or(&size);
+                    let cols = size
+                        .get("cols")
+                        .and_then(Value::as_u64)
+                        .ok_or("tui-test did not report viewport width")?;
+                    let rows = size
+                        .get("rows")
+                        .and_then(Value::as_u64)
+                        .ok_or("tui-test did not report viewport height")?;
+                    if row as u64 >= rows || col as u64 >= cols {
+                        return Err(format!(
+                            "click row {row}, col {col} is outside the {cols}x{rows} viewport"
+                        ));
+                    }
+                    vec![
+                        "mouse".into(),
+                        "click".into(),
+                        col.to_string(),
+                        row.to_string(),
+                    ]
+                };
+                command(binary, &self.session, &args, None).map(|_| ())
             }
+            InputTransport::Custom(dispatch_fn) => dispatch_fn(key, text, click),
         }
-        command(&self.binary, &self.session, &args, None).map(|_| ())
     }
 }
 
-fn validate_key(token: &str) -> Result<(), String> {
+pub(crate) fn validate_key(token: &str) -> Result<(), String> {
     let parts: Vec<_> = token.split('+').collect();
     let (key, modifiers) = parts.split_last().ok_or("key must not be empty")?;
     let lower = key.to_ascii_lowercase();
@@ -164,91 +241,90 @@ fn validate_key(token: &str) -> Result<(), String> {
 }
 
 fn find_binary() -> Result<PathBuf, String> {
-    Ok(if let Some(path) = std::env::var_os("TUI_TEST_BIN") {
-        PathBuf::from(path)
-    } else {
-        std::env::var_os("PATH")
-            .and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|dir| dir.join("tui-test"))
-                    .find(|path| path.is_file())
-            })
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| PathBuf::from(home).join(".local/bin/tui-test"))
-                    .filter(|path| path.is_file())
-            })
-            .ok_or("tui-test is required: install it or set TUI_TEST_BIN")?
-    })
+    if let Some(path) = std::env::var_os("TUI_TEST_BIN") {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(sibling) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("tui-test")))
+        .filter(|path| path.is_file())
+    {
+        return Ok(sibling);
+    }
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        for profile in ["release", "debug"] {
+            let vendored = PathBuf::from(manifest_dir)
+                .join("vendor/tui-test/target")
+                .join(profile)
+                .join("tui-test");
+            if vendored.is_file() {
+                return Ok(vendored);
+            }
+        }
+    }
+    std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("tui-test"))
+                .find(|path| path.is_file())
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".local/bin/tui-test"))
+                .filter(|path| path.is_file())
+        })
+        .ok_or_else(|| "tui-test is required: build vendor/tui-test, install it, or set TUI_TEST_BIN".to_string())
 }
 
 struct Session {
-    binary: PathBuf,
+    engine: Arc<tui_test::Engine>,
     name: String,
-    directory: PathBuf,
     active: bool,
     input_enabled: Arc<Mutex<bool>>,
 }
 
 impl Session {
     fn new() -> Result<Self, String> {
-        let binary = find_binary()?;
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| error.to_string())?
             .as_nanos();
         let name = format!(
-            "tuisee-{}-{unique}-{}",
+            "tui-see-{}-{unique}-{}",
             std::process::id(),
             NEXT_SESSION.fetch_add(1, Ordering::Relaxed)
         );
-        let directory = std::env::temp_dir().join(&name);
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
-            .map_err(|error| format!("create tui-test directory: {error}"))?;
+        let engine = Arc::new(tui_test::Engine::new(
+            name.clone(),
+            Arc::new(tui_test::logger::Logger::disabled()),
+            std::env::temp_dir().join(format!("{name}.cast")),
+        ));
         Ok(Self {
-            binary,
+            engine,
             name,
-            directory,
             active: false,
             input_enabled: Arc::new(Mutex::new(false)),
         })
     }
 
-    fn command(&self, args: &[String], cancelled: Option<&AtomicBool>) -> Result<Value, String> {
-        command(&self.binary, &self.name, args, cancelled)
-    }
-
     fn input_handle(&self) -> InputHandle {
         InputHandle {
-            binary: self.binary.clone(),
+            transport: InputTransport::InProcess(self.engine.clone()),
             session: self.name.clone(),
             enabled: self.input_enabled.clone(),
-            identity: None,
         }
     }
 
     fn close(&mut self) -> Result<(), String> {
         if self.active {
             self.input_handle().disable();
-            self.command(&["close".into()], None)?;
+            let result = self
+                .engine
+                .execute(tui_test::Operation::Close)
+                .map(|_| ())
+                .map_err(|error| format!("tui-test close failed: {}", error.message));
             self.active = false;
-            // tui-test leaves these pointers/locks after closing. This globally unique
-            // session name belongs only to this capture; do not enumerate other sessions.
-            if let Some(home) = std::env::var_os("HOME") {
-                let runtime = PathBuf::from(home).join(".tui-test");
-                for suffix in ["recording", "pid.lock"] {
-                    let path = runtime.join(format!("{}.{suffix}", self.name));
-                    match fs::remove_file(path) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(format!("remove tui-test session metadata: {error}"));
-                        }
-                    }
-                }
-            }
+            return result;
         }
         Ok(())
     }
@@ -257,7 +333,6 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.close();
-        let _ = fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -641,12 +716,12 @@ impl Cast {
         Ok(())
     }
 
+    #[cfg(test)]
     fn tick(
         &mut self,
         elapsed: Duration,
         callback: &mut impl FnMut(Option<Screen>, u64) -> Result<(), String>,
     ) -> Result<(), String> {
-        // Let a startup drawing become the initial frame; silent children still get a viewport.
         let frame = if !self.emitted && elapsed >= Duration::from_millis(100) {
             self.emitted = true;
             Some(Screen::from_vt(self.parser.screen()))
@@ -676,7 +751,10 @@ fn validate_size(cols: u16, rows: u16) -> Result<(), String> {
 
 /// Native discovery does not start a daemon or open a terminal.
 pub(crate) fn list_sessions() -> Result<Value, String> {
-    command(&find_binary()?, "default", &["sessions".into()], None)
+    let Ok(binary) = find_binary() else {
+        return Ok(serde_json::json!({ "sessions": [] }));
+    };
+    command(&binary, "default", &["sessions".into()], None)
 }
 
 fn native_identity(
@@ -892,10 +970,12 @@ pub(crate) fn attach_with_input(
     let identity = native_identity(&binary, name, Some(cancelled))?;
     let (mut initial, mut ended) = snapshot(&binary, name, cancelled)?;
     let handle = InputHandle {
-        binary: binary.clone(),
+        transport: InputTransport::External {
+            binary: binary.clone(),
+            identity,
+        },
         session: name.into(),
         enabled: Arc::new(Mutex::new(true)),
-        identity: Some(identity),
     };
     let _revoke = RevokeInput(handle.clone());
     if cancelled.load(Ordering::Relaxed) {
@@ -1017,8 +1097,105 @@ pub(crate) fn attach_with_input(
     }
 }
 
-/// Run an argv in an owned terminal and stream its output, including idle clock ticks.
-/// The automatic recorder is installed before the child starts, so startup output is retained.
+fn snapshot_color(
+    color: Option<tui_test::terminal::cell::Color>,
+    colors: &tui_test::terminal::emu::ColorTable,
+    default_palette: &[tui_test::profile::Rgb; 16],
+    foreground: bool,
+) -> crate::screen::Rgb {
+    use tui_test::terminal::cell::Color;
+    match color {
+        None => {
+            if foreground {
+                crate::screen::DEFAULT_FG
+            } else {
+                crate::screen::DEFAULT_BG
+            }
+        }
+        Some(Color::Named(named)) => {
+            let idx = usize::from(named.index());
+            let rgb = colors.palette[idx];
+            if rgb != default_palette[idx] {
+                crate::screen::Rgb(rgb.r, rgb.g, rgb.b)
+            } else {
+                crate::screen::palette(named.index())
+            }
+        }
+        Some(Color::Idx(idx)) => crate::screen::palette(idx),
+        Some(Color::Rgb(r, g, b)) => crate::screen::Rgb(r, g, b),
+    }
+}
+
+fn screen_from_snapshot(snap: &tui_test::engine::LiveSnapshot) -> Result<Screen, String> {
+    use tui_test::terminal::cell::Attrs;
+    let (cols, rows) = snap.frame.size;
+    validate_size(cols, rows)?;
+    let (cols, rows) = (usize::from(cols), usize::from(rows));
+    let default_palette = tui_test::profile::Colors::default().ansi();
+    let mut cells = Vec::with_capacity(cols * rows);
+    for row in 0..rows {
+        let line = snap.frame.grid.get(row);
+        for col in 0..cols {
+            let Some(emu_cell) = line.and_then(|r| r.get(col)) else {
+                cells.push(crate::screen::Cell {
+                    width: 1,
+                    fg: crate::screen::DEFAULT_FG,
+                    bg: crate::screen::DEFAULT_BG,
+                    ..Default::default()
+                });
+                continue;
+            };
+            let mut fg = snapshot_color(emu_cell.fg, &snap.colors, &default_palette, true);
+            let mut bg = snapshot_color(emu_cell.bg, &snap.colors, &default_palette, false);
+            if emu_cell.attrs.contains(Attrs::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if emu_cell.attrs.contains(Attrs::INVISIBLE) {
+                fg = bg;
+            }
+            if emu_cell.ch.is_empty() {
+                if col > 0 {
+                    if let Some(prev) = cells.last_mut() {
+                        prev.width = 2;
+                    }
+                }
+                cells.push(crate::screen::Cell {
+                    ch: String::new(),
+                    width: 0,
+                    fg,
+                    bg,
+                    bold: emu_cell.attrs.contains(Attrs::BOLD),
+                    dim: emu_cell.attrs.contains(Attrs::DIM),
+                    underline: emu_cell.underline.is_underlined(),
+                });
+            } else {
+                cells.push(crate::screen::Cell {
+                    ch: emu_cell.ch.to_string(),
+                    width: 1,
+                    fg,
+                    bg,
+                    bold: emu_cell.attrs.contains(Attrs::BOLD),
+                    dim: emu_cell.attrs.contains(Attrs::DIM),
+                    underline: emu_cell.underline.is_underlined(),
+                });
+            }
+        }
+    }
+    let cursor = if snap.frame.cursor_visible {
+        let (col, row) = (usize::from(snap.frame.cursor.0), usize::from(snap.frame.cursor.1));
+        (row < rows && col < cols).then_some((row, col))
+    } else {
+        None
+    };
+    Ok(Screen {
+        cols,
+        rows,
+        cells,
+        cursor,
+    })
+}
+
+/// Run an argv in an owned terminal and stream its output directly from the in-process emulator.
 pub(crate) fn run_with_input(
     program: &[String],
     cols: u16,
@@ -1035,33 +1212,28 @@ pub(crate) fn run_with_input(
         return Ok(());
     }
     let mut session = Session::new()?;
-    let config = session.directory.join("config.toml");
-    fs::write(
-        &config,
-        "[recording]\ndirectory = \"casts\"\n[trace]\nmode = \"on\"\ndirectory = \"traces\"\n",
-    )
-    .map_err(|error| format!("write tui-test config: {error}"))?;
-    let mut args = vec![
-        "run".into(),
-        "--config".into(),
-        config.to_string_lossy().into_owned(),
-        "--cols".into(),
-        cols.to_string(),
-        "--rows".into(),
-        rows.to_string(),
-        "--".into(),
-    ];
-    args.extend_from_slice(program);
+    let options = tui_test::api::RunOptions {
+        backend: tui_test::Backend::default(),
+        program: program[0].clone(),
+        args: program[1..].to_vec(),
+        profile: tui_test::profile::Profile::default(),
+        cols,
+        rows,
+        cwd: None,
+        env: Vec::new(),
+        wait_ready: None,
+        restart: false,
+        timeouts: tui_test::api::Timeouts::default(),
+        recording: tui_test::api::AutomaticRecording::default(),
+        style: tui_test::render::style::Style::default(),
+    };
     session.active = true;
     let started = Instant::now();
     let result = (|| {
-        let response = session.command(&args, Some(cancelled))?;
-        let path = response
-            .get("recording")
-            .and_then(Value::as_str)
-            .ok_or("tui-test did not return a live recording path")?;
-        let mut file =
-            File::open(path).map_err(|error| format!("open tui-test recording: {error}"))?;
+        session
+            .engine
+            .execute(tui_test::Operation::Run(options))
+            .map_err(|error| format!("tui-test run failed: {}", error.message))?;
         if cancelled.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -1070,43 +1242,50 @@ pub(crate) fn run_with_input(
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = true;
         on_ready(session.input_handle())?;
-        let mut cast = Cast::new(cols, rows);
-        let mut next_state = Instant::now();
+        let mut last_rev = 0u64;
+        let mut emitted = false;
         loop {
-            cast.drain(&mut file, false, cancelled, &mut on_tick)?;
             if cancelled.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            if Instant::now() >= next_state {
-                let state = session.command(&["state".into()], Some(cancelled))?;
-                next_state = Instant::now() + Duration::from_millis(100);
-                if !state.get("exited").unwrap_or(&Value::Null).is_null()
-                    || !state.get("exit_signal").unwrap_or(&Value::Null).is_null()
-                {
-                    session.close()?;
-                    cast.drain(&mut file, true, cancelled, &mut on_tick)?;
-                    if !cast.emitted {
-                        cast.emitted = true;
-                        on_tick(Some(Screen::from_vt(cast.parser.screen())), cast.last_ms)?;
+            match session
+                .engine
+                .wait_for_frame(Some(last_rev), Duration::from_millis(25))
+            {
+                Some(snap) => {
+                    let t_ms = started.elapsed().as_millis() as u64;
+                    if snap.revision != last_rev {
+                        last_rev = snap.revision;
+                        emitted = true;
+                        on_tick(Some(screen_from_snapshot(&snap)?), t_ms)?;
                     }
-                    cast.tick(started.elapsed(), &mut on_tick)?;
-                    if let Some(code) = state
-                        .get("exited")
-                        .and_then(Value::as_i64)
-                        .filter(|code| *code != 0)
-                    {
-                        return Err(format!("tui-test child exited with status {code}"));
+                    if snap.frame.exited.is_some() || snap.exit_signal.is_some() {
+                        session.close()?;
+                        if !emitted {
+                            on_tick(Some(screen_from_snapshot(&snap)?), t_ms)?;
+                        }
+                        on_tick(None, t_ms)?;
+                        if let Some(code) = snap.frame.exited.filter(|code| *code != 0) {
+                            return Err(format!("tui-test child exited with status {code}"));
+                        }
+                        if let Some(signal) = snap.exit_signal {
+                            return Err(format!("tui-test child exited from signal {signal}"));
+                        }
+                        return Ok(());
                     }
-                    if let Some(signal) =
-                        state.get("exit_signal").filter(|signal| !signal.is_null())
-                    {
-                        return Err(format!("tui-test child exited from signal {signal}"));
+                }
+                None => {
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    if !emitted && elapsed >= 100 {
+                        if let Some(snap) = session.engine.wait_for_frame(None, Duration::ZERO) {
+                            emitted = true;
+                            on_tick(Some(screen_from_snapshot(&snap)?), elapsed)?;
+                            continue;
+                        }
                     }
-                    return Ok(());
+                    on_tick(None, elapsed)?;
                 }
             }
-            cast.tick(started.elapsed(), &mut on_tick)?;
-            thread::sleep(Duration::from_millis(25));
         }
     })();
     let cleanup = session.close();
@@ -1195,24 +1374,28 @@ mod tests {
             .is_err()
         );
         for recorded in [false, true] {
-            let mut fixture = Session::new().unwrap();
+            use std::os::unix::fs::DirBuilderExt;
+            let binary = find_binary().unwrap();
+            let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+            let name = format!("tuisee-ext-fixture-{}-{unique}", std::process::id());
+            let dir = std::env::temp_dir().join(&name);
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             let mut args = vec!["run".into()];
             if recorded {
-                let config = fixture.directory.join("config.toml");
+                let config = dir.join("config.toml");
                 fs::write(&config,"[recording]\ndirectory = \"casts\"\n[trace]\nmode = \"on\"\ndirectory = \"traces\"\n").unwrap();
                 args.extend(["--config".into(), config.to_string_lossy().into_owned()]);
             }
             args.extend(["--cols".into(),"40".into(),"--rows".into(),"6".into(),"--".into(),"python3".into(),"-u".into(),"-c".into(),
                 "import os,tty,time;tty.setraw(0);os.write(1,b'READY');ch=os.read(0,1);os.write(1,b' GOT:'+ch);time.sleep(60)".into()]);
-            fixture.active = true;
-            fixture.command(&args, None).unwrap();
+            command(&binary, &name, &args, None).unwrap();
             let cancelled = AtomicBool::new(false);
             let handle = RefCell::new(None::<InputHandle>);
             let mut sent = false;
             let mut observed = false;
             let began = Instant::now();
             attach_with_input(
-                &fixture.name,
+                &name,
                 &cancelled,
                 |input| {
                     *handle.borrow_mut() = Some(input);
@@ -1253,11 +1436,11 @@ mod tests {
                     .dispatch(Some("Enter"), None, None)
                     .is_err()
             );
-            assert!(fixture.command(&["state".into()], None).unwrap()["exited"].is_null());
+            assert!(command(&binary, &name, &["state".into()], None).unwrap()["exited"].is_null());
             let error_handle = RefCell::new(None::<InputHandle>);
             assert!(
                 attach_with_input(
-                    &fixture.name,
+                    &name,
                     &AtomicBool::new(false),
                     |input| {
                         *error_handle.borrow_mut() = Some(input);
@@ -1275,8 +1458,9 @@ mod tests {
                     .dispatch(Some("Enter"), None, None)
                     .is_err()
             );
-            assert!(fixture.command(&["state".into()], None).unwrap()["exited"].is_null());
-            fixture.close().unwrap();
+            assert!(command(&binary, &name, &["state".into()], None).unwrap()["exited"].is_null());
+            let _ = command(&binary, &name, &["close".into()], None);
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 
@@ -1297,10 +1481,12 @@ mod tests {
             assert!(validate_key(key).is_err(), "accepted {key:?}");
         }
         let input = InputHandle {
-            binary: "not-an-executable".into(),
+            transport: InputTransport::External {
+                binary: "not-an-executable".into(),
+                identity: (0, None),
+            },
             session: "test".into(),
             enabled: Arc::new(Mutex::new(true)),
-            identity: None,
         };
         let clone = input.clone();
         assert!(input.dispatch(None, None, None).is_err());

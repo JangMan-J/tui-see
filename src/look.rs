@@ -60,7 +60,7 @@ fn out_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })))
-        .join("tuisee")
+        .join("tui-see")
 }
 
 /// Fonts load once per process: fontconfig lookups cost more than a whole look.

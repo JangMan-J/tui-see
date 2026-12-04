@@ -31,6 +31,37 @@ pub fn run(
     )
 }
 
+pub fn capture_raw(
+    program: &[String],
+    cols: u16,
+    rows: u16,
+    cancelled: &AtomicBool,
+    mut on_tick: impl FnMut(Option<crate::screen::Screen>, u64, &dyn Fn(&str) -> Result<(), String>) -> Result<(), String>,
+) -> Result<(), String> {
+    validate(program, cols, rows)?;
+    let handle = std::cell::OnceCell::new();
+    crate::tui_test::run_with_input(
+        program,
+        cols,
+        rows,
+        cancelled,
+        |input| {
+            let _ = handle.set(input);
+            Ok(())
+        },
+        |screen, t_ms| {
+            let send_text = |text: &str| {
+                if let Some(input) = handle.get() {
+                    input.dispatch(None, Some(text), None)
+                } else {
+                    Ok(())
+                }
+            };
+            on_tick(screen, t_ms, &send_text)
+        },
+    )
+}
+
 pub(crate) fn run_with_input(
     program: &[String],
     cols: u16,
@@ -58,12 +89,21 @@ pub(crate) fn attach_with_input(
     on_source: impl FnMut(&crate::screen::Screen, &Value, u64) -> Result<(), String>,
     emit: impl FnMut(Value, &dyn Fn() -> Option<Value>, &crate::screen::Screen) -> Result<(), String>,
 ) -> Result<(), String> {
-    drive(
-        cancelled,
-        |on_tick| crate::tui_test::attach_with_input(name, cancelled, on_ready, on_tick),
-        on_source,
-        emit,
-    )
+    if crate::zellij::is_zellij_target(name) {
+        drive(
+            cancelled,
+            |on_tick| crate::zellij::attach_with_input(name, cancelled, on_ready, on_tick),
+            on_source,
+            emit,
+        )
+    } else {
+        drive(
+            cancelled,
+            |on_tick| crate::tui_test::attach_with_input(name, cancelled, on_ready, on_tick),
+            on_source,
+            emit,
+        )
+    }
 }
 
 fn drive(

@@ -7,6 +7,9 @@ pub trait Target: Send + Sync {
     fn observe(&self) -> Result<Value, String>;
     fn key(&self, key: &str) -> Result<Value, String>;
     fn cancelled(&self) -> bool;
+    fn wait_change(&self, _after_revision: u64, timeout: Duration) {
+        std::thread::sleep(timeout.min(Duration::from_millis(10)));
+    }
 }
 type Pos = [usize; 2];
 
@@ -203,7 +206,8 @@ pub fn act_at(
                     &steps,
                 ));
             }
-            let points = candidates(&control.observe()?);
+            let obs = control.observe()?;
+            let points = candidates(&obs);
             let next = match after(&points, old, target, axis, stride) {
                 Ok(p) => p,
                 Err(reason) => return Ok(refusal(reason, Some(start), None, target, &steps)),
@@ -230,7 +234,8 @@ pub fn act_at(
                     &steps,
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let rev = obs["source_revision"].as_u64().unwrap_or(0);
+            control.wait_change(rev, step_deadline.saturating_duration_since(Instant::now()));
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Terminal cell grid. Parses styled viewport rows and persistent ANSI terminal state.
 
 use serde::{Serialize, Deserialize};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -305,6 +306,33 @@ impl Screen {
         let cursor = frame.get("cursor").and_then(Value::as_array).and_then(|a| Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize)));
         Ok(Screen { cols, rows, cells, cursor })
     }
+}
+
+/// Cell state for comparisons: the grapheme (blank normalised to empty) and effective style.
+pub fn sig(c: &Cell) -> Cell {
+    Cell {
+        ch: if c.ch == " " { String::new() } else { c.ch.clone() },
+        width: 1,
+        fg: c.fg,
+        bg: c.bg,
+        bold: c.bold,
+        dim: c.dim,
+        underline: c.underline,
+    }
+}
+
+pub type Rect = [usize; 4];
+
+/// Merge a set of cells into row-wise rectangles of consecutive columns.
+pub fn cells_to_rects(cells: &BTreeSet<(usize, usize)>) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    for &(r, c) in cells {
+        match out.last_mut() {
+            Some(last) if last[0] == r && last[3] + 1 == c => last[3] = c,
+            _ => out.push([r, c, r, c]),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

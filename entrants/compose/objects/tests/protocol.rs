@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
-use tuisee::screen::{Cell, Screen};
-use tuisee::watch::engine::{check_keyframe, sig, Item};
+use tui_see::screen::{Cell, Screen};
+use tui_trial::watch::engine::{check_keyframe, sig, Item};
 
 /// Lanes: (label, directory relative to this crate). `original` is the missing-object
 /// robustness lane; `enriched-v2` and `public-objects` are Team B's public object-complete copies

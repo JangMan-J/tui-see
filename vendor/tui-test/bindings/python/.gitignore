@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.venv/
+src/tui_test/tui_test_ffi.dll
+src/tui_test/libtui_test_ffi.so
+src/tui_test/libtui_test_ffi.dylib

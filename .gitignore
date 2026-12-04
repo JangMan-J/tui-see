@@ -1,4 +1,6 @@
 target/
+vendor/tui-test/target/
 tests/fixtures/reference/scratch/
 __pycache__/
 entrants/**/reports/
+/check.me

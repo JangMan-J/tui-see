@@ -420,3 +420,39 @@ pub fn render_delta_overlay(
     }
     Some((img, crop, changed_bbox))
 }
+
+/// Crop an unannotated clean terminal region `[top, left, bottom, right]` (inclusive cells).
+/// When `min_px` is set and the raw crop is smaller on either axis, integer nearest-neighbor
+/// upscaling keeps crisp glyph and border edges while satisfying vision-model patch floors.
+pub fn crop_clean_region(
+    screen: &RgbImage,
+    cols: usize,
+    rows: usize,
+    region: [usize; 4],
+    min_px: Option<(u32, u32)>,
+) -> RgbImage {
+    let [top, left, bottom, right] = region;
+    let cw = screen.width() as f32 / cols.max(1) as f32;
+    let ch = screen.height() as f32 / rows.max(1) as f32;
+    let x0 = ((left as f32) * cw).round().max(0.0) as u32;
+    let y0 = ((top as f32) * ch).round().max(0.0) as u32;
+    let x1 = (((right + 1) as f32) * cw).round().min(screen.width() as f32) as u32;
+    let y1 = (((bottom + 1) as f32) * ch).round().min(screen.height() as f32) as u32;
+    let sw = x1.saturating_sub(x0).max(1);
+    let sh = y1.saturating_sub(y0).max(1);
+    let cropped = image::imageops::crop_imm(screen, x0, y0, sw, sh).to_image();
+    if let Some((min_w, min_h)) = min_px {
+        if sw < min_w || sh < min_h {
+            let sx = min_w.div_ceil(sw);
+            let sy = min_h.div_ceil(sh);
+            let scale = sx.max(sy).clamp(2, 8);
+            return image::imageops::resize(
+                &cropped,
+                sw * scale,
+                sh * scale,
+                image::imageops::FilterType::Nearest,
+            );
+        }
+    }
+    cropped
+}

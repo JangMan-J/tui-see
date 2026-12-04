@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.tsbuildinfo
+native/*.node
+native/*.dylib
+native/*.so
+native/*.dll
+npm/
+target/

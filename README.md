@@ -1,24 +1,24 @@
-# Tuisee (`tuisee`)
+# `tui-see` (with `tui-trial`)
 
-Tuisee lets an agent drive a terminal program with keys, text, and mouse clicks, and see the resulting changes as positioned text, styles, and motion. Microsoft `tui-test` captures the program’s terminal output. Tuisee interprets that output in Rust and sends a baseline followed by compact updates. For an already-running terminal, Tuisee can capture the viewport itself and return numbered objects with cell coordinates.
+`tui-see` lets an agent drive a terminal program with keys, text, and mouse clicks, and see the resulting changes as positioned text, styles, and motion. Vendored Microsoft `tui-test` runs owned terminals in-process via `tui-test-rs` (pure-Rust `alacritty_terminal` backend) and also provides the `tui-test` binary for external attachable sessions. `tui-see` interprets that output in Rust and sends a baseline followed by compact updates. For an already-running terminal, `tui-see` can capture the viewport itself and return numbered objects with cell coordinates.
 
 ## Build and install
 
-Building requires Rust on Linux. Live streaming uses Microsoft `tui-test`. Active-window inspection uses Spectacle on KDE Wayland, or xprop and ImageMagick import on X11. Terminal-row capture also works on a headless machine. Rendering a numbered overlay uses fontconfig and a monospace font.
+Building requires Rust on Linux. Active-window inspection uses Spectacle on KDE Wayland, or xprop and ImageMagick import on X11. Terminal-row capture also works on a headless machine. Rendering a numbered overlay uses fontconfig and a monospace font.
 
 ```sh
-cargo build --release --locked
-install -Dm755 target/release/tuisee "$HOME/.local/bin/tuisee"
+cargo build --release --locked --workspace
+install -Dm755 target/release/tui-see target/release/tui-trial target/release/tui-test "$HOME/.local/bin/"
 ```
 
-The optional [external entrants](entrants/README.md) have their own build script, `./scripts/build-entrants.sh`. Native presets are built into Tuisee.
+The optional [external entrants](entrants/README.md) have their own build script, `./scripts/build-entrants.sh`. Native presets are built into `tui-trial`.
 
 ## MCP
 
 Print a client configuration block with the absolute path of the executable being invoked:
 
 ```sh
-tuisee --mcp
+tui-see --mcp
 ```
 
 It emits JSON with this shape (the command path comes from your installation):
@@ -26,15 +26,15 @@ It emits JSON with this shape (the command path comes from your installation):
 ```json
 {
   "mcpServers": {
-    "tuisee": {
-      "command": "/absolute/path/to/tuisee",
+    "tui-see": {
+      "command": "/absolute/path/to/tui-see",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-Add the entry to the MCP client configuration. `tuisee mcp` starts the stdio server.
+Add the entry to the MCP client configuration. `tui-see mcp` starts the stdio server.
 
 | Tool | When to use it |
 |---|---|
@@ -94,31 +94,31 @@ Use `steer` for a marker that continues moving after a keypress. The optional gu
 ## Inspect a terminal from the CLI
 
 ```sh
-tuisee look --active-window --cols 100 --rows 30
-tuisee look --cols 100 --rows 30 --capture-command tui-test --session demo text
-tuisee look --image shot.png --cols 120 --rows 40
-tuisee look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
+tui-see look --active-window --cols 100 --rows 30
+tui-see look --cols 100 --rows 30 --capture-command tui-test --session demo text
+tui-see look --image shot.png --cols 120 --rows 40
+tui-see look --image shot.png --cols 120 --rows 40 --viewport 39,62,1200,840
 ```
 
 Each object has a zone letter, inclusive zero-based row and column bounds, and a containing object where applicable. The optional overlay uses the same numbers as the object list. Desktop captures and saved images report geometry. A live session or viewport-export command also supplies terminal text.
 
-## Work with saved frames
+## Evaluation (`tui-trial`)
 
-Use `frames --record --out frames.ndjson -- ./my-tui` to record a program, `watch -- ./my-tui` to run the live entrant engine, `frames --from-jsonl` to convert saved viewport rows, `run` to replay a recording, and `gauntlet` to compare combinations of analysis stages. See each command’s `--help` for its input and output options.
+Use `tui-trial frames --record --out frames.ndjson -- ./my-tui` to record a program, `tui-trial watch -- ./my-tui` to run the live entrant engine, `tui-trial frames --from-jsonl` to convert saved viewport rows, `tui-trial run` to replay a recording, and `tui-trial gauntlet` to compare combinations of analysis stages. See `tui-trial <command> --help` for input and output options.
 
-## Stream a terminal through tui-test
+## Stream a terminal
 
 ```sh
-tuisee stream --cols 82 --rows 30 -- ./my-tui
+tui-see stream --cols 82 --rows 30 -- ./my-tui
 ```
 
-Tuisee launches the command in a private [Microsoft tui-test](https://github.com/microsoft/tui-test) terminal. Its timestamped ANSI output feeds a persistent Rust terminal emulator. A program can split an escape sequence across writes, overwrite a previous cell, or switch screen buffers. For a program launched with `stream_start`, the private recording grows for the lifetime of the session and is removed when it closes. Output events are the units Tuisee observes. An application can combine several drawing operations in one event.
+`tui-see` launches the command in-process via `tui-test-rs` and reads live terminal cells directly from its Rust terminal emulator without writing intermediate recordings to disk. Output changes are the units `tui-see` observes. An application can combine several drawing operations in one write.
 
-The CLI writes one JSON update per line. The first update establishes the viewport. Later updates describe changed cells by position and style, with motion observed between deliveries. Each update reports up to 64 entries per motion list and counts any omitted details. The ordinary delivery interval is at least 200 ms. A quiet screen produces no periodic keyframe. Tuisee sends a fresh baseline when the dimensions change or when encoding the whole screen costs less than describing the changes. An MCP reader can also request a fresh baseline by omitting its sequence number. A reader that falls behind receives the current screen with `resync: true`. Motion history from missed deliveries is unavailable.
+The CLI writes one JSON update per line. The first update establishes the viewport. Later updates describe changed cells by position and style, with motion observed between deliveries. Each update reports up to 64 entries per motion list and counts any omitted details. The ordinary delivery interval is at least 200 ms. A quiet screen produces no periodic keyframe. `tui-see` sends a fresh baseline when the dimensions change or when encoding the whole screen costs less than describing the changes. An MCP reader can also request a fresh baseline by omitting its sequence number. A reader that falls behind receives the current screen with `resync: true`. Motion history from missed deliveries is unavailable.
 
 Coordinates are zero-based. A keyframe fills the grid from `fill`, then applies the positioned `runs`. A delta applies runs to `base_seq`. Each run uses a local style index and carries text, individual graphemes, or a repeated glyph and count. `cursor` gives the current position or null for hidden. `observed_at_ms` timestamps the source, while `t_ms` timestamps delivery.
 
-For programs paced by a clock supported by libfaketime, you can slow the program itself. For example, `tuisee stream -- faketime -m -f "+0 x0.25" ./my-tui` runs its clock at quarter speed. The capture and delivery clocks continue at normal speed.
+For programs paced by a clock supported by libfaketime, you can slow the program itself. For example, `tui-see stream -- faketime -m -f "+0 x0.25" ./my-tui` runs its clock at quarter speed. The capture and delivery clocks continue at normal speed.
 
 ## How it works
 
@@ -137,13 +137,13 @@ For programs paced by a clock supported by libfaketime, you can slow the program
   - Rules are leftover line cells.
   - Text is runs of ink.
 - **Rendering:** box-drawing and block characters are drawn as shapes, the way terminals draw them. Other glyphs come from fontconfig's `monospace` font (override with `TUISEE_FONT`).
-- **Overlay files:** written to `$XDG_RUNTIME_DIR/tuisee` (falling back to `/run/user/$UID/tuisee`, override with `TUISEE_DIR`); the newest 32 are kept.
+- **Overlay files:** written to `$XDG_RUNTIME_DIR/tui-see` (falling back to `/run/user/$UID/tui-see`, override with `TUISEE_DIR`); the newest 32 are kept.
 
 ## Tests
 
 ```sh
-cargo test
-python3 scripts/check-mcp.py target/release/tuisee
+cargo test --workspace
+python3 scripts/check-mcp.py target/release/tui-see
 ```
 
 The MCP check launches a private terminal to verify stream updates and cleanup. The screenshot regression tests use saved images in `tests/data/`.

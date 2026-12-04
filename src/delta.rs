@@ -1,8 +1,7 @@
 //! Cropped image deliveries from source cells in an owned terminal session.
 use crate::eye::{SubWindowTracker, VelocityChange};
-use crate::screen::Screen;
+use crate::screen::{Rect, Screen, cells_to_rects, sig};
 use crate::shapes::{Obj, Zones};
-use crate::watch::engine::{Rect, cells_to_rects, sig};
 use crate::{look, render};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;

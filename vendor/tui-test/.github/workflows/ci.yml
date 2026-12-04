@@ -1,0 +1,272 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            bin: target/debug/tui-test
+          - os: windows-2022
+            bin: target/debug/tui-test.exe
+          - os: ubuntu-24.04
+            bin: target/debug/tui-test
+    runs-on: ${{ matrix.os }}
+    env:
+      TUI_TEST_BIN: ${{ github.workspace }}/${{ matrix.bin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: |
+          rustup toolchain install stable --profile default
+          rustup default stable
+          rustup component add clippy rustfmt
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.16.0"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: bindings/js/package-lock.json
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: bindings/go/go.mod
+          cache-dependency-path: bindings/go/go.sum
+
+      - name: Install maintenance script dependencies
+        run: npm ci --prefix .github/scripts --ignore-scripts
+
+      - run: cargo fmt --all -- --check
+      - name: Verify generated native declarations
+        run: cargo run --locked -p tui-test-bindgen -- --check
+      - name: Compile the native header as C and C++
+        if: runner.os != 'Windows'
+        run: |
+          cc -std=c11 -fsyntax-only -Icrates/tui-test-ffi/include .github/scripts/check-native-header.c
+          c++ -std=c++17 -x c++ -fsyntax-only -Icrates/tui-test-ffi/include .github/scripts/check-native-header.c
+      - name: Test native package assembly
+        if: runner.os == 'Linux'
+        run: |
+          npm test --prefix .github/scripts
+          node .github/scripts/release/verify-go-version.mjs
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p tui-test-rs --all-targets --no-default-features -- -D warnings
+      - run: cargo build -p tui-test-cli -p tui-test-ffi
+      - run: cargo test --workspace -- --test-threads=1
+      # The recording renderer and its font catalog are behind a feature that
+      # is off by default, so the line above never compiles them in.
+      - run: cargo test -p tui-test-rs --features recording-font-jetbrains-mono-styles -- --test-threads=1
+
+      - name: Test Go binding
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) library=libtui_test_ffi.so ;;
+            macOS) library=libtui_test_ffi.dylib ;;
+            Windows) library=tui_test_ffi.dll ;;
+            *) echo "Unsupported runner: $RUNNER_OS" >&2; exit 1 ;;
+          esac
+          export TUI_TEST_NATIVE_LIBRARY="$GITHUB_WORKSPACE/target/debug/$library"
+          export CGO_ENABLED=0
+          cd bindings/go
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            printf 'Go files need formatting:\n%s\n' "$unformatted" >&2
+            exit 1
+          fi
+          go vet ./...
+          go test ./...
+          go run ./examples/smoke
+          CGO_ENABLED=1 go test -tags=tuitest_abi_check -run '^TestNativeLayoutMatchesCompiler$' -count=1 ./internal/native
+
+      - name: Test embedded Go consumer
+        shell: bash
+        run: |
+          case "$RUNNER_OS" in
+            Linux) library=libtui_test_ffi.so ;;
+            macOS) library=libtui_test_ffi.dylib ;;
+            Windows) library=tui_test_ffi.dll ;;
+            *) echo "Unsupported runner: $RUNNER_OS" >&2; exit 1 ;;
+          esac
+          target="$(rustc -vV | sed -n 's/^host: //p')"
+          node .github/scripts/release/package-native.mjs native \
+            --library "target/debug/$library" --target "$target" \
+            --output target/native-packages
+          node .github/scripts/release/package-native.mjs go \
+            --artifacts target/native-packages --target "$target" \
+            --output "$RUNNER_TEMP/go-package"
+          node .github/scripts/test-go-embedded.mjs "$RUNNER_TEMP/go-package"
+          cd "$RUNNER_TEMP/go-package"
+          unset TUI_TEST_NATIVE_LIBRARY
+          CGO_ENABLED=0 go test ./...
+          CGO_ENABLED=1 go test -race ./...
+
+      - uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        if: runner.os == 'Linux'
+        with:
+          tool: cargo-zigbuild
+
+      - name: Test embedded Go compatibility on Linux
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
+          node bindings/js/scripts/build-native.mjs --debug --target x86_64-unknown-linux-gnu --zig
+          RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=-crt-static" cargo zigbuild --locked -p tui-test-ffi --target x86_64-unknown-linux-musl
+          for target in x86_64-unknown-linux-gnu x86_64-unknown-linux-musl; do
+            node .github/scripts/release/check-native-elf.mjs \
+              --library "target/$target/debug/libtui_test_ffi.so" --target "$target"
+            node .github/scripts/release/package-native.mjs native \
+              --library "target/$target/debug/libtui_test_ffi.so" --target "$target" \
+              --output target/native-packages
+          done
+          node .github/scripts/release/package-native.mjs go \
+            --artifacts target/native-packages --output "$RUNNER_TEMP/go-linux-package" \
+            --target x86_64-unknown-linux-gnu --target x86_64-unknown-linux-musl
+          (
+            cd "$RUNNER_TEMP/go-linux-package"
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+              -o "$GITHUB_WORKSPACE/target/go-gnu-smoke" ./examples/smoke
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+              -ldflags '-I /lib/ld-musl-x86_64.so.1' \
+              -o "$GITHUB_WORKSPACE/target/go-musl-smoke" ./examples/smoke
+          )
+          for image in almalinux:8 rockylinux:9 ubuntu:24.04; do
+            docker run --rm --network none --platform linux/amd64 \
+              -v "$PWD/target/go-gnu-smoke:/smoke:ro" "$image" /smoke
+          done
+          docker run --rm --network none --platform linux/amd64 \
+            -v "$PWD/target/go-musl-smoke:/smoke:ro" alpine:3.23 /smoke
+          docker run --rm --platform linux/amd64 \
+            -v "$RUNNER_TEMP/go-linux-package:/work:ro" \
+            -w /work golang:1.26-alpine \
+            sh -c 'go build -o /tmp/smoke ./examples/smoke && /tmp/smoke'
+
+      - name: Install Python binding
+        run: python -m pip install --disable-pip-version-check -e ./bindings/python
+
+      - name: Test Python binding
+        run: python -m unittest discover -s bindings/python/tests -v
+
+      - name: Install Node dependencies
+        run: npm ci --prefix bindings/js
+
+      - name: Install trace viewer development tools
+        run: npm ci --prefix trace-viewer
+
+      - name: Verify embedded trace viewer assets and types
+        run: |
+          npm run check --prefix trace-viewer
+          npm run test:unit --prefix trace-viewer
+
+      - name: Test standalone trace viewer offline
+        if: runner.os == 'Linux'
+        working-directory: trace-viewer
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test
+
+      - name: Test Node binding
+        run: npm run test:node --prefix bindings/js
+
+      - name: Verify generated Node declarations
+        shell: bash
+        run: |
+          cargo run --locked -p tui-test-bindgen -- --check
+          ! grep -Eq 'JsonValue|Promise<unknown>|\brequest\(|\bBuffer\b' bindings/js/native/index.d.ts
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: runner.os == 'Linux'
+        with:
+          bun-version: latest
+
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        if: runner.os == 'Linux'
+        with:
+          deno-version: v2.x
+
+      - name: Test Node binding with Bun
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: npm run test:bun --prefix bindings/js
+
+      - name: Test Node binding with Deno
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: npm run test:deno --prefix bindings/js
+
+  compatibility:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Python 3.8
+            runtime: python
+            version: "3.8"
+          - name: Python current
+            runtime: python
+            version: "3.14"
+          - name: Node 20
+            runtime: node
+            version: "20"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: |
+          rustup toolchain install stable --profile default
+          rustup default stable
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: "0.16.0"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.runtime == 'python'
+        with:
+          python-version: ${{ matrix.version }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.runtime == 'node'
+        with:
+          node-version: ${{ matrix.version }}
+          cache: npm
+          cache-dependency-path: bindings/js/package-lock.json
+
+      - name: Test Python compatibility
+        if: matrix.runtime == 'python'
+        run: |
+          python -m pip install --disable-pip-version-check -e ./bindings/python
+          python -m unittest discover -s bindings/python/tests -v
+
+      - name: Test Node compatibility
+        if: matrix.runtime == 'node'
+        run: |
+          npm ci --prefix bindings/js
+          npm run test:node --prefix bindings/js

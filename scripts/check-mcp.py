@@ -681,7 +681,7 @@ def check_attach(client, server, environment, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", nargs="?", default=str(ROOT / "target/release/tuisee"))
+    parser.add_argument("binary", nargs="?", default=str(ROOT / "target/release/tui-see"))
     parser.add_argument("--timeout", type=float, default=15, help="seconds per request (default: 15)")
     parser.add_argument("--mines", default=shutil.which("mines"), help="TuiGames Mines executable (detected on PATH by default)")
     args = parser.parse_args()
@@ -692,8 +692,8 @@ def main():
     config_output = subprocess.run([str(binary), "--mcp"], capture_output=True, check=True, timeout=args.timeout)
     assert not config_output.stderr, config_output.stderr.decode(errors="replace")
     config = json.loads(config_output.stdout)
-    assert set(config["mcpServers"]) == {"tuisee"}, config
-    server = config["mcpServers"]["tuisee"]
+    assert set(config["mcpServers"]) == {"tui-see"}, config
+    server = config["mcpServers"]["tui-see"]
     advertised = Path(server["command"])
     assert advertised.is_absolute() and advertised.resolve(strict=True) == binary, server
     assert server["args"] == ["mcp"], server
@@ -714,7 +714,7 @@ def main():
                 "capabilities": {},
                 "clientInfo": {"name": "tuisee-mcp-check", "version": "1.0"},
             })
-            assert initialized["serverInfo"]["name"] == "tuisee", initialized
+            assert initialized["serverInfo"]["name"] == "tui-see", initialized
             client.notify("notifications/initialized")
             listing = client.request("tools/list", {})
             names = {tool["name"] for tool in listing["tools"]}

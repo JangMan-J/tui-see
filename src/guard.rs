@@ -110,6 +110,7 @@ pub fn worker(
             Ok(frame) => frame,
             Err(_) => break "target_closed",
         };
+        let wait_rev = frame["source_revision"].as_u64();
         if let Some(bounds) = options.bounds {
             if frame["rows"]
                 .as_u64()
@@ -191,12 +192,12 @@ pub fn worker(
             }
         }
         publish(receipt.clone());
-        // Small sleeps keep stop responsive even while the viewport is unchanged.
-        for _ in 0..4 {
-            if stopped.load(Ordering::Relaxed) || target.cancelled() {
-                break;
+        if !stopped.load(Ordering::Relaxed) && !target.cancelled() {
+            if let Some(rev) = wait_rev {
+                target.wait_change(rev, Duration::from_millis(40));
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
     };
     receipt["stage"] = json!("stopped");

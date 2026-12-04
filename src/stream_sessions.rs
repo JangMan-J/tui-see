@@ -233,6 +233,7 @@ impl Session {
         let run = self.guard.lock().unwrap().take();
         if let Some(run) = run {
             run.stop.store(true, Ordering::Release);
+            self.changed.notify_all();
             let _ = run.worker.join();
         }
         let mut receipt = self.guard_receipt.lock().unwrap();
@@ -254,7 +255,7 @@ impl Session {
         let worker_stop = stop.clone();
         let target = self.clone();
         let first = initial.clone();
-        let worker = std::thread::Builder::new().name("tuisee-guard".into()).spawn(move || {
+        let worker = std::thread::Builder::new().name("tui-see-guard".into()).spawn(move || {
             let result = crate::guard::worker(target.as_ref(), &options, &worker_stop, first, |value| {
                 *target.guard_receipt.lock().unwrap() = value;
             });
@@ -445,6 +446,16 @@ impl crate::act_at::Target for Session {
     fn observe(&self) -> Result<Value, String> { self.observation() }
     fn key(&self, key: &str) -> Result<Value, String> { self.dispatch_key(key) }
     fn cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
+    fn wait_change(&self, after_revision: u64, timeout: Duration) {
+        let state = self.state.lock().unwrap();
+        if state.source_revision == after_revision
+            && !state.ended
+            && !self.cancelled.load(Ordering::Acquire)
+            && !timeout.is_zero()
+        {
+            let _ = self.changed.wait_timeout(state, timeout);
+        }
+    }
 }
 
 fn validate_input(key: Option<&str>, text: Option<&str>, click: Option<(usize, usize)>, timeout_ms: u64) -> Result<(), String> {
@@ -583,7 +594,7 @@ impl Sessions {
             }
             let mut value = session.read_view(&id, None, INITIAL_WAIT, view.as_ref())?;
             value["reused"] = json!(true);
-            value["source"] = json!("tui-test");
+            value["source"] = json!(if name.starts_with("zellij:") { "zellij" } else { "tui-test" });
             value["native_name"] = json!(name);
             value["ownership"] = json!("attached");
             value["owned"] = json!(false);
@@ -634,7 +645,7 @@ impl Sessions {
         match session.read_view(&id, None, INITIAL_WAIT, view.as_ref()) {
             Ok(mut initial) if !initial["update"].is_null() => {
                 initial["reused"] = json!(false);
-                initial["source"] = json!("tui-test");
+                initial["source"] = json!(if name.starts_with("zellij:") { "zellij" } else { "tui-test" });
                 initial["native_name"] = json!(name);
                 initial["ownership"] = json!("attached");
                 initial["owned"] = json!(false);
@@ -686,8 +697,17 @@ impl Sessions {
         self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| format!("unknown stream {id}"))
     }
 
-    pub fn grid(&self, id: &str) -> Result<Value, String> {
+    pub fn grid(&self, id: &str, view: Option<&View>, include_idle_markers: bool) -> Result<Value, String> {
         let mut value = self.get(id)?.observation()?;
+        if !include_idle_markers {
+            strip_idle_markers(&mut value);
+        }
+        if let Some(view) = view {
+            let rows = value["rows"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+            let cols = value["cols"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+            let region = view.region.resolve(rows, cols, view.zones)?;
+            filter_grid_region(&mut value, region);
+        }
         value["session_id"] = json!(id);
         Ok(value)
     }
@@ -800,6 +820,79 @@ impl Drop for Sessions {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+fn nonzero_pair(v: &Value) -> bool {
+    v.as_array().is_some_and(|a| {
+        a.first().and_then(Value::as_i64).unwrap_or(0) != 0
+            || a.get(1).and_then(Value::as_i64).unwrap_or(0) != 0
+    })
+}
+
+fn strip_idle_markers(value: &mut Value) {
+    if let Some(markers) = value["markers"].as_array_mut() {
+        markers.retain(|m| {
+            nonzero_pair(&m["delta"])
+                || nonzero_pair(&m["velocity"])
+                || m["state"] == "occluded"
+                || !m["appearance_change"].is_null()
+        });
+    }
+}
+
+fn rect_intersects(a: [usize; 4], r: [usize; 4]) -> bool {
+    !(a[2] < r[0] || a[0] > r[2] || a[3] < r[1] || a[1] > r[3])
+}
+
+fn value_rect(v: &Value) -> Option<[usize; 4]> {
+    let a = v.as_array()?;
+    Some([
+        usize::try_from(a.first()?.as_u64()?).ok()?,
+        usize::try_from(a.get(1)?.as_u64()?).ok()?,
+        usize::try_from(a.get(2)?.as_u64()?).ok()?,
+        usize::try_from(a.get(3)?.as_u64()?).ok()?,
+    ])
+}
+
+fn value_pos(v: &Value) -> Option<(usize, usize)> {
+    let a = v.as_array()?;
+    Some((
+        usize::try_from(a.first()?.as_u64()?).ok()?,
+        usize::try_from(a.get(1)?.as_u64()?).ok()?,
+    ))
+}
+
+fn item_in_region(item: &Value, region: [usize; 4]) -> bool {
+    if let Some((row, col)) = value_pos(&item["pos"]) {
+        return crate::region::contains(region, row, col);
+    }
+    if let Some(rect) = value_rect(&item["rect"]) {
+        return rect_intersects(rect, region);
+    }
+    false
+}
+
+fn filter_grid_region(value: &mut Value, region: [usize; 4]) {
+    if let Some(boxes) = value["boxes"].as_array_mut() {
+        boxes.retain(|b| value_rect(&b["rect"]).is_some_and(|rect| rect_intersects(rect, region)));
+    }
+    if let Some(chips) = value["chips"].as_array_mut() {
+        chips.retain(|c| item_in_region(c, region));
+    }
+    if let Some(markers) = value["markers"].as_array_mut() {
+        markers.retain(|m| item_in_region(m, region));
+    }
+    if let Some(occluded) = value["occluded"].as_array_mut() {
+        occluded.retain(|o| {
+            value_pos(&o["cell"]).is_some_and(|(row, col)| crate::region::contains(region, row, col))
+        });
+    }
+    if let Some((row, col)) = value_pos(&value["cursor"]) {
+        if !crate::region::contains(region, row, col) {
+            value["cursor"] = Value::Null;
+        }
+    }
+    value["region"] = json!(region);
 }
 
 #[cfg(test)]
@@ -976,7 +1069,7 @@ mod tests {
             &json!({"chips":[{"velocity_age_ms":10}],"markers":[{"velocity_age_ms":20}]}),30).unwrap();
         session.state.lock().unwrap().source.as_mut().unwrap().received = Instant::now()-Duration::from_millis(100);
         sessions.sessions.lock().unwrap().insert("test".into(), session);
-        let observation = sessions.grid("test").unwrap();
+        let observation = sessions.grid("test", None, false).unwrap();
         assert!(observation["chips"][0]["velocity_age_ms"].as_u64().unwrap() >= 110);
         assert!(observation["source_age_ms"].as_u64().unwrap() >= 100);
         assert_eq!(observation["source_revision"],1);
@@ -1114,5 +1207,56 @@ mod tests {
         assert!(sessions.snapshot_screen("test").is_err());
         assert!(sessions.input("test", Some("Right"), None, None, None, 0, None).is_err());
         assert!(session.input("test", Some("Right"), None, None, None, 0, None).unwrap_err().contains("stopped"));
+    }
+
+    #[test]
+    fn grid_region_filters_boxes_chips_markers_occluded_and_cursor() {
+        let mut value = json!({
+            "cols": 40,
+            "rows": 12,
+            "cursor": [9, 30],
+            "boxes": [
+                {"rect": [0, 0, 5, 10]},
+                {"rect": [7, 20, 11, 39]}
+            ],
+            "chips": [
+                {"pos": [3, 2], "rect": [3, 2, 3, 8]},
+                {"pos": [8, 25], "rect": [8, 25, 8, 30]}
+            ],
+            "markers": [
+                {"marker_id": "m1", "pos": [3, 2]},
+                {"marker_id": "m2", "pos": [8, 25]}
+            ],
+            "occluded": [
+                {"cell": [3, 2]},
+                {"cell": [10, 35]}
+            ]
+        });
+        filter_grid_region(&mut value, [1, 0, 5, 12]);
+        assert_eq!(value["region"], json!([1, 0, 5, 12]));
+        assert_eq!(value["cursor"], Value::Null);
+        assert_eq!(value["boxes"].as_array().unwrap().len(), 1);
+        assert_eq!(value["chips"].as_array().unwrap().len(), 1);
+        assert_eq!(value["markers"].as_array().unwrap().len(), 1);
+        assert_eq!(value["occluded"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn grid_omits_idle_markers_by_default() {
+        let mut value = json!({
+            "markers": [
+                {"marker_id": "idle", "delta": [0, 0], "velocity": [0, 0], "state": "active", "appearance_change": null},
+                {"marker_id": "moving", "delta": [0, 1], "velocity": [0, 1], "state": "active", "appearance_change": null},
+                {"marker_id": "hidden", "delta": [0, 0], "velocity": [0, 0], "state": "occluded", "appearance_change": null}
+            ]
+        });
+        strip_idle_markers(&mut value);
+        let ids: Vec<_> = value["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["marker_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["moving", "hidden"]);
     }
 }

@@ -252,7 +252,8 @@ pub fn steer(
             steps.push(json!({"key":key,"from":p,"reason":"target_axis"}));
             pending = Some(p);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let rev = v["source_revision"].as_u64().unwrap_or(0);
+        control.wait_change(rev, deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(25)));
     }
 }
 #[cfg(test)]

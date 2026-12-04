@@ -12,6 +12,21 @@ pub enum Region {
 }
 
 impl Region {
+    pub fn parse_cli(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic() {
+            return Ok(Self::Zone(s.to_owned()));
+        }
+        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+        if parts.len() == 4 {
+            let nums: Result<Vec<usize>, _> = parts.into_iter().map(|p| p.parse::<usize>()).collect();
+            if let Ok(v) = nums {
+                return Ok(Self::Rect([v[0], v[1], v[2], v[3]]));
+            }
+        }
+        Err(format!("region must be a zone letter (e.g. E) or top,left,bottom,right cell integers; got {raw:?}"))
+    }
+
     pub fn resolve(&self, rows: usize, cols: usize, zones: (usize, usize)) -> Result<Rect, String> {
         if rows == 0 || cols == 0 {
             return Err("region requires a nonempty viewport".into());
