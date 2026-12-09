@@ -102,3 +102,43 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" dist/tui-see-*.tar.gz dist/SHA256SUMS \
               --verify-tag --generate-notes --title "${GITHUB_REF_NAME}"
           fi
+
+  # Publishes `tui-see-pty` and `tui-see` to crates.io via OIDC Trusted Publishing after the
+  # GitHub Release tarballs are live, so `cargo binstall tui-see` resolves immediately.
+  # Requires one manual first `cargo publish` of both crates and Trusted Publishing configured
+  # on crates.io for both `tui-see-pty` and `tui-see` (owner: JangMan-J, repo: tui-see,
+  # workflow: release.yml, environment: crates-io).
+  publish-crate:
+    needs: [release]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check crates.io status for this version
+        id: crates
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          pty_code=$(curl -s -o /dev/null -w '%{http_code}' -A "tui-see-release" "https://crates.io/api/v1/crates/tui-see-pty/${version}")
+          see_code=$(curl -s -o /dev/null -w '%{http_code}' -A "tui-see-release" "https://crates.io/api/v1/crates/tui-see/${version}")
+          echo "pty_published=$([ "$pty_code" = "200" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "see_published=$([ "$see_code" = "200" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Authenticate with crates.io (OIDC Trusted Publishing)
+        if: steps.crates.outputs.pty_published == 'false' || steps.crates.outputs.see_published == 'false'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish tui-see-pty to crates.io
+        if: steps.crates.outputs.pty_published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          cargo publish --locked -p tui-see-pty
+          sleep 15
+      - name: Publish tui-see to crates.io
+        if: steps.crates.outputs.see_published == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p tui-see

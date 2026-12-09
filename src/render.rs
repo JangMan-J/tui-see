@@ -18,9 +18,7 @@ pub struct Fonts {
     ascent: f32,
 }
 
-const EMBEDDED_MONO: &[u8] = include_bytes!(
-    "../vendor/tui-test/crates/tui-test/assets/jetbrains-mono/JetBrainsMono-Regular.ttf"
-);
+const EMBEDDED_MONO: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
 fn fc_match(pattern: &str) -> Option<PathBuf> {
     let out = Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;

@@ -13,10 +13,16 @@ curl -fsSL https://raw.githubusercontent.com/JangMan-J/tui-see/main/install.sh |
 tui-see --mcp
 ```
 
-Or via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (configured via `[package.metadata.binstall]` in `Cargo.toml`):
+Or via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (prebuilt binary, no compile):
 
 ```sh
-cargo binstall --git https://github.com/JangMan-J/tui-see tui-see
+cargo binstall tui-see
+```
+
+Or compile directly from crates.io:
+
+```sh
+cargo install tui-see
 ```
 
 **Platform support:**
