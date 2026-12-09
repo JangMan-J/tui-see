@@ -158,7 +158,7 @@ For programs paced by a clock supported by libfaketime, you can slow the program
   - Boxes are rectangular holes in a 3-pixel-per-cell frame of line arms, with title gaps bridged.
   - Rules are leftover line cells.
   - Text is runs of ink.
-- **Rendering:** box-drawing and block characters are drawn as shapes, the way terminals draw them. Other glyphs come from fontconfig's `monospace` font (override with `TUISEE_FONT`).
+- **Rendering:** box-drawing and block characters are drawn as shapes, the way terminals draw them. Other glyphs use the bundled JetBrains Mono font (override with `TUISEE_FONT`) with system symbol/CJK fallbacks.
 - **Overlay files:** written to `$XDG_RUNTIME_DIR/tui-see` (falling back to `/run/user/$UID/tui-see`, override with `TUISEE_DIR`); the newest 32 are kept.
 
 ## Tests

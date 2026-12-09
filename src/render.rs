@@ -22,17 +22,6 @@ const EMBEDDED_MONO: &[u8] = include_bytes!(
     "../vendor/tui-test/crates/tui-test/assets/jetbrains-mono/JetBrainsMono-Regular.ttf"
 );
 
-const SYSTEM_MONO_PATHS: &[&str] = &[
-    "/System/Library/Fonts/SFNSMono.ttf",
-    "/System/Library/Fonts/Menlo.ttc",
-    "/System/Library/Fonts/Monaco.ttf",
-    "/System/Library/Fonts/Supplemental/Courier New.ttf",
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-];
-
 const SYSTEM_FALLBACK_PATHS: &[&str] = &[
     "/System/Library/Fonts/Apple Symbols.ttf",
     "/System/Library/Fonts/STHeiti Medium.ttc",
@@ -49,9 +38,9 @@ fn fc_match(pattern: &str) -> Option<PathBuf> {
 
 impl Fonts {
     /// `TUISEE_FONT` names the primary font file.
-    /// Otherwise prefers `Adwaita Mono` or fontconfig's `monospace`, then common
-    /// macOS/Linux system monospace fonts, and finally the bundled JetBrains Mono.
-    /// A few common fonts back it up for missing glyphs.
+    /// Otherwise uses the bundled JetBrains Mono so cell geometry and overlays are
+    /// deterministic across Linux, WSL2, and macOS without requiring fontconfig.
+    /// System/fontconfig symbol and CJK fonts back it up for missing glyphs.
     pub fn load(px: f32) -> Result<Fonts, String> {
         let mut paths: Vec<PathBuf> = Vec::new();
         let mut faces: Vec<FontVec> = Vec::new();
@@ -64,24 +53,9 @@ impl Fonts {
             paths.push(path);
             faces.push(face);
         } else {
-            let discovered = fc_match("Adwaita Mono")
-                .filter(|p| p.to_string_lossy().contains("AdwaitaMono"))
-                .or_else(|| fc_match("monospace"))
-                .or_else(|| SYSTEM_MONO_PATHS.iter().map(PathBuf::from).find(|p| p.is_file()));
-            if let Some(p) = discovered {
-                if let Some(face) = std::fs::read(&p)
-                    .ok()
-                    .and_then(|data| FontVec::try_from_vec_and_index(data, 0).ok())
-                {
-                    paths.push(p);
-                    faces.push(face);
-                }
-            }
-            if faces.is_empty() {
-                let face = FontVec::try_from_vec_and_index(EMBEDDED_MONO.to_vec(), 0)
-                    .map_err(|_| "cannot load bundled JetBrains Mono font".to_string())?;
-                faces.push(face);
-            }
+            let face = FontVec::try_from_vec_and_index(EMBEDDED_MONO.to_vec(), 0)
+                .map_err(|_| "cannot load bundled JetBrains Mono font".to_string())?;
+            faces.push(face);
         }
         for fallback in ["DejaVu Sans Mono", "Noto Sans Mono", "Noto Sans Symbols 2", "Noto Sans CJK SC"] {
             if let Some(p) = fc_match(fallback) {
@@ -108,7 +82,7 @@ impl Fonts {
             }
         }
         let scaled = faces[0].as_scaled(PxScale::from(px));
-        let cw = scaled.h_advance(faces[0].glyph_id('M')).round().max(1.0) as usize;
+        let cw = scaled.h_advance(faces[0].glyph_id('M')).ceil().max(1.0) as usize;
         let ch = (scaled.ascent() - scaled.descent()).round().max(1.0) as usize;
         let ascent = scaled.ascent();
         Ok(Fonts { faces, cw, ch, px, ascent })
