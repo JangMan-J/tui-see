@@ -55,6 +55,8 @@ name = "tui-see"
 description = "tui-see: deterministic terminal UI vision and scene-graph MCP server for coding agents"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/JangMan-J/tui-see"
 
 [[bin]]
 name = "tui-see"

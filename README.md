@@ -2,12 +2,34 @@
 
 `tui-see` lets an agent drive a terminal program with keys, text, and mouse clicks, and see the resulting changes as positioned text, styles, and motion. Vendored Microsoft `tui-test` runs owned terminals in-process via `tui-test-rs` (pure-Rust `alacritty_terminal` backend) and also provides the `tui-test` binary for external attachable sessions. `tui-see` interprets that output in Rust and sends a baseline followed by compact updates. For an already-running terminal, `tui-see` can capture the viewport itself and return numbered objects with cell coordinates.
 
-## Build and install
+## Install
 
-Building requires Rust on Linux. Active-window inspection uses Spectacle on KDE Wayland, or xprop and ImageMagick import on X11. Terminal-row capture also works on a headless machine. Rendering a numbered overlay uses fontconfig and a monospace font.
+### npm (prebuilt binaries for Linux, WSL2, and macOS)
+
+Requires Node.js ≥ 22. The npm wrapper downloads and SHA-256-verifies the matching release archive (`tui-see`, `tui-trial`, and `tui-test`) from GitHub Releases on first run and caches it locally.
 
 ```sh
-cargo build --release --locked --workspace
+npm install -g @jangmanj/tui-see
+tui-see --mcp
+```
+
+Or run directly with `npx`:
+
+```sh
+npx @jangmanj/tui-see --mcp
+```
+
+**Platform support:**
+- **Linux (`x64`, `arm64`)**: Full support — PTY streaming, MCP, ANSI capture, Zellij panes, and active-window desktop capture (KDE Wayland via Spectacle; X11 via `xprop` + ImageMagick `import`).
+- **Windows (WSL2)**: Use the `linux-x64` / `linux-arm64` build inside WSL2. Native Windows is not supported (the runtime uses Unix process groups and non-blocking `poll`/`fcntl`).
+- **macOS (`arm64`, `x64`)**: Full PTY streaming, MCP, ANSI capture, Zellij panes, and overlay rendering (uses macOS system monospace fonts or bundled JetBrains Mono). Active-window desktop capture (`active_window: true`) is Linux-only; use `stream_attach`, `stream_start`, or `capture_argv` on macOS.
+
+### Build from source
+
+Building requires Rust (edition 2024, ≥ 1.90) on Linux or macOS. Overlay rendering uses fontconfig (`fc-match`) when present, system monospace fonts, or the bundled JetBrains Mono fallback (override with `TUISEE_FONT`).
+
+```sh
+cargo build --release --locked --bin tui-see --bin tui-trial --bin tui-test
 install -Dm755 target/release/tui-see target/release/tui-trial target/release/tui-test "$HOME/.local/bin/"
 ```
 

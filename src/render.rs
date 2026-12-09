@@ -18,39 +18,93 @@ pub struct Fonts {
     ascent: f32,
 }
 
+const EMBEDDED_MONO: &[u8] = include_bytes!(
+    "../vendor/tui-test/crates/tui-test/assets/jetbrains-mono/JetBrainsMono-Regular.ttf"
+);
+
+const SYSTEM_MONO_PATHS: &[&str] = &[
+    "/System/Library/Fonts/SFNSMono.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Monaco.ttf",
+    "/System/Library/Fonts/Supplemental/Courier New.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+];
+
+const SYSTEM_FALLBACK_PATHS: &[&str] = &[
+    "/System/Library/Fonts/Apple Symbols.ttf",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+];
+
 fn fc_match(pattern: &str) -> Option<PathBuf> {
     let out = Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
     let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
     path.is_file().then_some(path)
 }
 
 impl Fonts {
     /// `TUISEE_FONT` names the primary font file.
-    /// Otherwise prefers `Adwaita Mono` or fontconfig's `monospace`.
+    /// Otherwise prefers `Adwaita Mono` or fontconfig's `monospace`, then common
+    /// macOS/Linux system monospace fonts, and finally the bundled JetBrains Mono.
     /// A few common fonts back it up for missing glyphs.
     pub fn load(px: f32) -> Result<Fonts, String> {
-        let primary = match std::env::var_os("TUISEE_FONT") {
-            Some(p) => PathBuf::from(p),
-            None => fc_match("Adwaita Mono")
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut faces: Vec<FontVec> = Vec::new();
+        if let Some(p) = std::env::var_os("TUISEE_FONT") {
+            let path = PathBuf::from(p);
+            let data = std::fs::read(&path)
+                .map_err(|e| format!("cannot read TUISEE_FONT {}: {e}", path.display()))?;
+            let face = FontVec::try_from_vec_and_index(data, 0)
+                .map_err(|_| format!("cannot load font {}", path.display()))?;
+            paths.push(path);
+            faces.push(face);
+        } else {
+            let discovered = fc_match("Adwaita Mono")
                 .filter(|p| p.to_string_lossy().contains("AdwaitaMono"))
                 .or_else(|| fc_match("monospace"))
-                .ok_or("no monospace font: install fontconfig and a monospace font, or set TUISEE_FONT to a .ttf file")?,
-        };
-        let mut paths = vec![primary];
+                .or_else(|| SYSTEM_MONO_PATHS.iter().map(PathBuf::from).find(|p| p.is_file()));
+            if let Some(p) = discovered {
+                if let Some(face) = std::fs::read(&p)
+                    .ok()
+                    .and_then(|data| FontVec::try_from_vec_and_index(data, 0).ok())
+                {
+                    paths.push(p);
+                    faces.push(face);
+                }
+            }
+            if faces.is_empty() {
+                let face = FontVec::try_from_vec_and_index(EMBEDDED_MONO.to_vec(), 0)
+                    .map_err(|_| "cannot load bundled JetBrains Mono font".to_string())?;
+                faces.push(face);
+            }
+        }
         for fallback in ["DejaVu Sans Mono", "Noto Sans Mono", "Noto Sans Symbols 2", "Noto Sans CJK SC"] {
             if let Some(p) = fc_match(fallback) {
                 if !paths.contains(&p) {
-                    paths.push(p);
+                    if let Some(face) = std::fs::read(&p)
+                        .ok()
+                        .and_then(|data| FontVec::try_from_vec_and_index(data, 0).ok())
+                    {
+                        paths.push(p);
+                        faces.push(face);
+                    }
                 }
             }
         }
-        let mut faces = Vec::new();
-        for (n, p) in paths.iter().enumerate() {
-            let face = std::fs::read(p).ok().and_then(|data| FontVec::try_from_vec_and_index(data, 0).ok());
-            match face {
-                Some(f) => faces.push(f),
-                None if n == 0 => return Err(format!("cannot load font {}", p.display())),
-                None => {}
+        for p in SYSTEM_FALLBACK_PATHS.iter().map(PathBuf::from) {
+            if p.is_file() && !paths.contains(&p) {
+                if let Some(face) = std::fs::read(&p)
+                    .ok()
+                    .and_then(|data| FontVec::try_from_vec_and_index(data, 0).ok())
+                {
+                    paths.push(p);
+                    faces.push(face);
+                }
             }
         }
         let scaled = faces[0].as_scaled(PxScale::from(px));

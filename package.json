@@ -1,0 +1,52 @@
+{
+  "name": "@jangmanj/tui-see",
+  "version": "0.1.0",
+  "description": "Let an agent drive a terminal program and see the result: numbered regions, styles, motion, live viewport capture, Zellij panes.",
+  "license": "MIT",
+  "author": "JangMan-J",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JangMan-J/tui-see.git"
+  },
+  "homepage": "https://github.com/JangMan-J/tui-see#readme",
+  "bugs": {
+    "url": "https://github.com/JangMan-J/tui-see/issues"
+  },
+  "type": "module",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "tui",
+    "terminal",
+    "cli",
+    "ai-agents",
+    "coding-agent",
+    "vision",
+    "automation",
+    "zellij"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "tui-see": "./bin/tui-see.mjs",
+    "tui-trial": "./bin/tui-trial.mjs"
+  },
+  "files": [
+    "bin",
+    "npm/platforms.mjs",
+    "binaries.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check": "npm test && npm run smoke:pack",
+    "smoke:pack": "node scripts/smoke-pack.mjs",
+    "version": "node scripts/sync-version.mjs && git add Cargo.toml crates/tui-trial/Cargo.toml Cargo.lock",
+    "bootstrap:npm": "bash scripts/npm-bootstrap.sh"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

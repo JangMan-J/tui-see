@@ -18,7 +18,7 @@ import time
 
 
 TOOLS = {"inspect_ansi", "inspect_screen", "stream_start", "stream_attach", "stream_read", "stream_input", "stream_stop",
-         "stream_list", "grid", "delta", "wait", "act_at", "steer", "guard"}
+         "stream_list", "grid", "delta", "wait", "act_at", "steer", "guard", "decide"}
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -569,7 +569,8 @@ def check_ansi_file(client):
 
 def check_attach(client, server, environment, timeout):
     """Attach to a real native session without taking ownership of its lifetime."""
-    native = os.environ.get("TUI_TEST_BIN") or shutil.which("tui-test")
+    sibling = Path(server["command"]).resolve().parent / "tui-test"
+    native = os.environ.get("TUI_TEST_BIN") or (str(sibling) if sibling.is_file() else None) or shutil.which("tui-test")
     assert native, "tui-test executable is required for external attach verification"
     name = f"tuisee-attach-check-{os.getpid()}-{time.time_ns()}"
 
