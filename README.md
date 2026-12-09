@@ -4,29 +4,29 @@
 
 ## Install
 
-### npm (prebuilt binaries for Linux, WSL2, and macOS)
+### Prebuilt binaries (Linux, WSL2, and macOS)
 
-Requires Node.js ≥ 22. The npm wrapper downloads and SHA-256-verifies the matching release archive (`tui-see`, `tui-trial`, and `tui-test`) from GitHub Releases on first run and caches it locally.
+Downloads the matching GitHub Release tarball (`tui-see`, `tui-trial`, and sibling `tui-test`), verifies its SHA-256 against `SHA256SUMS`, and installs to `~/.local/bin` (override with `TUI_SEE_INSTALL_DIR`):
 
 ```sh
-npm install -g @jangmanj/tui-see
+curl -fsSL https://raw.githubusercontent.com/JangMan-J/tui-see/main/install.sh | sh
 tui-see --mcp
 ```
 
-Or run directly with `npx`:
+Or via [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall) (configured via `[package.metadata.binstall]` in `Cargo.toml`):
 
 ```sh
-npx @jangmanj/tui-see --mcp
+cargo binstall --git https://github.com/JangMan-J/tui-see tui-see
 ```
 
 **Platform support:**
-- **Linux (`x64`, `arm64`)**: Full support — PTY streaming, MCP, ANSI capture, Zellij panes, and active-window desktop capture (KDE Wayland via Spectacle; X11 via `xprop` + ImageMagick `import`).
-- **Windows (WSL2)**: Use the `linux-x64` / `linux-arm64` build inside WSL2. Native Windows is not supported (the runtime uses Unix process groups and non-blocking `poll`/`fcntl`).
-- **macOS (`arm64`, `x64`)**: Full PTY streaming, MCP, ANSI capture, Zellij panes, and overlay rendering (uses macOS system monospace fonts or bundled JetBrains Mono). Active-window desktop capture (`active_window: true`) is Linux-only; use `stream_attach`, `stream_start`, or `capture_argv` on macOS.
+- **Linux (`x86_64`, `aarch64`)**: Full support — PTY streaming, MCP, ANSI capture, Zellij panes, and active-window desktop capture (KDE Wayland via Spectacle; X11 via `xprop` + ImageMagick `import`).
+- **Windows (WSL2)**: Run the Linux build inside WSL2. Native Windows is not supported (the runtime uses Unix process groups and non-blocking `poll`/`fcntl`).
+- **macOS (`aarch64`, `x86_64`)**: Full PTY streaming, MCP, ANSI capture, Zellij panes, and overlay rendering (bundled JetBrains Mono, no fontconfig required). Active-window desktop capture (`active_window: true`) is Linux-only; use `stream_attach`, `stream_start`, or `capture_argv` on macOS.
 
 ### Build from source
 
-Building requires Rust (edition 2024, ≥ 1.90) on Linux or macOS. Overlay rendering uses fontconfig (`fc-match`) when present, system monospace fonts, or the bundled JetBrains Mono fallback (override with `TUISEE_FONT`).
+Building requires Rust (edition 2024, ≥ 1.90) on Linux or macOS. Overlay rendering uses the bundled JetBrains Mono font by default (override with `TUISEE_FONT`).
 
 ```sh
 cargo build --release --locked --bin tui-see --bin tui-trial --bin tui-test

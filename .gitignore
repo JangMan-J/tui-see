@@ -4,7 +4,3 @@ tests/fixtures/reference/scratch/
 __pycache__/
 entrants/**/reports/
 /check.me
-node_modules/
-/binaries.json
-/release-assets/
-/bundle/

@@ -14,22 +14,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  node:
-    name: Node ${{ matrix.node }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ["22", "lts/*"]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: ${{ matrix.node }}
-          package-manager-cache: false
-      - run: npm test
-      - run: npm pack --dry-run
-
   rust:
     name: Rust + MCP on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -40,16 +24,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "lts/*"
-          package-manager-cache: false
       - uses: Swatinem/rust-cache@v2
+      - name: Check install.sh syntax
+        run: sh -n install.sh
       - name: Run tui-see and tui-trial unit & integration tests
         run: cargo test --locked -p tui-see -p tui-trial
       - name: Build release binaries
         run: cargo build --release --locked --bin tui-see --bin tui-trial --bin tui-test
       - name: Verify MCP server end-to-end
         run: python3 scripts/check-mcp.py target/release/tui-see
-      - name: Verify npm pack + download + exec wrapper
-        run: npm run smoke:pack
