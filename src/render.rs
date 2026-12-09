@@ -22,11 +22,6 @@ const EMBEDDED_MONO: &[u8] = include_bytes!(
     "../vendor/tui-test/crates/tui-test/assets/jetbrains-mono/JetBrainsMono-Regular.ttf"
 );
 
-const SYSTEM_FALLBACK_PATHS: &[&str] = &[
-    "/System/Library/Fonts/Apple Symbols.ttf",
-    "/System/Library/Fonts/STHeiti Medium.ttc",
-];
-
 fn fc_match(pattern: &str) -> Option<PathBuf> {
     let out = Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
     if !out.status.success() {
@@ -67,17 +62,6 @@ impl Fonts {
                         paths.push(p);
                         faces.push(face);
                     }
-                }
-            }
-        }
-        for p in SYSTEM_FALLBACK_PATHS.iter().map(PathBuf::from) {
-            if p.is_file() && !paths.contains(&p) {
-                if let Some(face) = std::fs::read(&p)
-                    .ok()
-                    .and_then(|data| FontVec::try_from_vec_and_index(data, 0).ok())
-                {
-                    paths.push(p);
-                    faces.push(face);
                 }
             }
         }
