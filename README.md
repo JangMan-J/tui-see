@@ -19,7 +19,7 @@ Live cells and ANSI input preserve text and styles. Screenshots give geometry on
 - **Locate text and borders.** `tui-see look` reports numbered objects and their cell bounds. Add `--json` for scripts or `--overlay` for a PNG with matching numbers.
 - **Watch a program redraw.** `tui-see stream -- <program>` writes newline-delimited JSON, starting with a full screen and then reporting changes in position, style and motion.
 - **Use a running terminal.** `stream_list` finds external `tui-test` sessions and Zellij panes. `stream_attach` connects to one without taking over its lifetime.
-- **Check the effect of input.** Send a key, text or a click with `stream_input`. Use `wait` to catch a short-lived message between screen updates.
+- **Check the effect of input.** Send a key, text or a click with `stream_input`. Start `wait` before a short-lived message appears to catch it between updates.
 
 ## Get started
 
@@ -46,11 +46,11 @@ Or compile the crate:
 cargo install tui-see
 ```
 
-The built-in terminal can run programs on its own. To attach to an external `tui-test` session, install the companion binary as well and set `TUI_TEST_BIN` if it isn’t beside `tui-see` or on `PATH`.
+The built-in terminal can run programs on its own. To attach to an external `tui-test` session, install the companion binary as well. Set `TUI_TEST_BIN` if `tui-test` isn’t in the same directory as `tui-see` or on `PATH`.
 
 </details>
 
-Inspect two labels without opening a desktop window. Put `--capture-command` last: the remaining arguments go directly to the viewport command.
+Use `printf` to put two labels on a single line and see where they land. No desktop window is needed. Put `--capture-command` after the other options, followed by the command and its arguments.
 
 ```sh
 tui-see look --cols 24 --rows 3 --capture-command printf 'Open   Save\n'
@@ -100,9 +100,11 @@ For live input, coordinates refer to the whole terminal, even inside a crop. A `
 
 ## How it works
 
-**Terminal updates.** `src/tui_test.rs` starts a pseudoterminal with the vendored `tui-see-pty` engine and reads its cells in memory. `src/vision_stream.rs` groups redraws into updates normally spaced at least 200 ms apart. A quiet screen produces no periodic output. Motion lists retain up to 64 entries each. A sampled external session can miss a change that appears and disappears between samples.
+**Terminal updates.** `src/tui_test.rs` starts a pseudoterminal with the vendored `tui-see-pty` engine and reads its cells in memory. `src/vision_stream.rs` groups redraws into updates normally spaced at least 200 ms apart. A quiet screen produces no periodic output. Motion lists retain up to 64 entries each.
 
-A keyframe initializes the grid from `fill`, then applies `runs` using that message’s `styles`. A delta applies its runs to `base_seq`. Keep the latest `seq` for the same region and zone grid. Omit `after_seq` when changing either. If a reader falls behind, `resync: true` supplies a fresh screen without the missed motion history.
+`wait` checks the current screen and each frame captured while it waits. If `wait` sees the text in a captured frame, it remembers the match even if the message disappears before the next update goes out. It can’t look back at text that was already gone when the wait began. In an external session, a message that appears and disappears between samples can go undetected.
+
+A keyframe initializes the grid from `fill`, then applies `runs` using that message’s `styles`. A delta applies its `runs` to the screen identified by `base_seq`. Pass the latest `seq` as `after_seq` while the region and zone grid stay the same. Omit `after_seq` on the first read after changing either. If a reader falls behind, `resync: true` supplies a fresh screen without the missed motion history.
 
 **Screenshots.** For a PNG or JPEG, pass `--image`, `--cols` and `--rows` to `tui-see look`. The grid detector in `src/grid.rs` looks for cell boundaries that follow long edges and avoid cutting through glyphs. Automatic detection expects the terminal to span at least 55% of each image dimension. If padding or window chrome shifts the grid, give the exact pixel rectangle with `--viewport x,y,width,height`. Prefer PNG: JPEG artifacts can produce extra objects.
 
