@@ -16,7 +16,7 @@ fn inspect_source_schema(schema: &mut schemars::Schema) {
         ("session_id", json!({"type":"string"})),
         ("image_path", json!({"type":"string"})),
         ("ansi_path", json!({"type":"string"})),
-        ("capture_argv", json!({"type":"array", "minItems":1})),
+        ("capture_argv", json!({"type":"array", "minItems":1, "items":{"type":"string"}})),
         ("active_window", json!({"const":true})),
     ];
     let mut branches = Vec::new();
