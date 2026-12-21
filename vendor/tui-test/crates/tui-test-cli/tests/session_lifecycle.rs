@@ -1527,7 +1527,7 @@ fn restart_gracefully_recreates_a_run_with_its_metadata() {
         "--json".to_string(),
         "run".to_string(),
         "--backend".to_string(),
-        "rio".to_string(),
+        Backend::ALL.last().unwrap().as_str().to_string(),
         "--cols".to_string(),
         "93".to_string(),
         "--rows".to_string(),

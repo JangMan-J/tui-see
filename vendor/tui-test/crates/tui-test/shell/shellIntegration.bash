@@ -48,4 +48,5 @@ __su_precmd() {
     __su_started=1
     __su_preexec_armed=1
 }
-PROMPT_COMMAND=__su_precmd
+# Replace the whole array: a trailing prompt hook fires DEBUG before input arrives.
+PROMPT_COMMAND=(__su_precmd)
