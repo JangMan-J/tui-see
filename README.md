@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src=".github/assets/tui-see-banner.svg" width="100%" alt="tui-see — terminal screen inspector">
+
 # tui-see
 
 **A CLI and MCP server for inspecting terminal screens and driving interactive programs.**

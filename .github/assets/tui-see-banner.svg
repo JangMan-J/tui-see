@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="title desc">
+  <title id="title">tui-see — terminal screen inspector</title>
+  <desc id="desc">The letters “see” sit inside a numbered terminal-cell selection marked 01.</desc>
+  <defs>
+    <pattern id="cells" width="22" height="26" patternUnits="userSpaceOnUse" x="650" y="101">
+      <path d="M22 0H0v26" fill="none" stroke="#475a4a" stroke-width="1.5"/>
+    </pattern>
+    <path id="e" d="m831 192-11 11h-40l-13-13v-47l13-13h38l13 13v21h-62"/>
+  </defs>
+  <rect width="1280" height="360" fill="#11262b"/>
+  <!-- Only the selected object reveals the underlying cell grid. -->
+  <rect x="650" y="101" width="286" height="130" fill="#223735"/>
+  <rect x="650" y="101" width="286" height="130" fill="url(#cells)" stroke="#d6fd74" stroke-width="2"/>
+  <path d="M879 101V68h57v33Z" fill="#d6fd74"/>
+  <g fill="none" stroke="#11262b" stroke-width="3.5" stroke-linejoin="bevel">
+    <rect x="892" y="76" width="11" height="17" rx="3"/>
+    <path d="m910 80 5-4v17m-5 0h11"/>
+  </g>
+
+  <!-- A square-cut, single-line wordmark on the terminal baseline. -->
+  <g fill="none" stroke-width="15" stroke-linecap="square" stroke-linejoin="bevel">
+    <g stroke="#f4efdc">
+      <path d="M340 104v86l13 13h27m-58-66h53"/>
+      <path d="M407 132v59l12 12h25l23-18m0-53v71"/>
+      <path d="M502 136h18v67m-19 0h39"/>
+      <path d="M520 107v1m50 59h41"/>
+    </g>
+    <g stroke="#d6fd74">
+      <path d="m733 139-10-9h-40l-12 12v12l11 11h40l12 12v13l-13 13h-39l-12-10"/>
+      <use href="#e"/>
+      <use href="#e" x="85"/>
+    </g>
+  </g>
+  <text x="640" y="291" text-anchor="middle" font-family="monospace" font-size="26" letter-spacing="3.5" fill="#b8cfc9">TERMINAL SCREEN INSPECTOR</text>
+</svg>

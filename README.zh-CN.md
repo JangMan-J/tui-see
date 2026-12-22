@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src=".github/assets/tui-see-banner.svg" width="100%" alt="tui-see — 终端画面检查工具">
+
 # tui-see
 
 **通过命令行或 MCP 服务器查看终端画面，操作交互式程序。**
