@@ -1284,9 +1284,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let before_stop = Instant::now();
         session.stop_recording().unwrap();
-        let reader = png::Decoder::new(std::fs::File::open(&path).unwrap())
-            .read_info()
-            .unwrap();
+        let reader =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
+                .read_info()
+                .unwrap();
         assert_eq!(reader.info().animation_control.unwrap().num_frames, 1);
         let frame = reader.info().frame_control.unwrap();
         let duration =

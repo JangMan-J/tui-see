@@ -937,7 +937,7 @@ fn screenshots_dispatch_by_extension_without_changing_svg_output() {
     assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
     let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
     let mut reader = decoder.read_info().unwrap();
-    let mut pixels = vec![0; reader.output_buffer_size()];
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
     let info = reader.next_frame(&mut pixels).unwrap();
     assert_eq!((info.width, info.height), (236, 334));
     let pixels = &pixels[..info.buffer_size()];

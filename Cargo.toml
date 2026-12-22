@@ -43,7 +43,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 sha2 = "0.10.9"
 toml = "0.9"
-tui-test = { package = "tui-see-pty", version = "0.1.0", path = "vendor/tui-test/crates/tui-test" }
+tui-test = { package = "tui-see-pty", version = "0.1.1", path = "vendor/tui-test/crates/tui-test" }
 unicode-width = "0.2.2"
 vte = "0.15"
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
@@ -53,7 +53,7 @@ windows-sys = "0.61.2"
 [package]
 name = "tui-see"
 description = "tui-see: deterministic terminal UI vision and scene-graph MCP server for coding agents"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/JangMan-J/tui-see"
@@ -88,5 +88,5 @@ schemars = "1.2.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.152"
 tokio = { version = "1.53.2", features = ["rt", "macros", "io-std"] }
-tui-see-pty = { version = "0.1.0", path = "vendor/tui-test/crates/tui-test" }
+tui-see-pty = { version = "0.1.1", path = "vendor/tui-test/crates/tui-test" }
 vt100 = "0.16.2"

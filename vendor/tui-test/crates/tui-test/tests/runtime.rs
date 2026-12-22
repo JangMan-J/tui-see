@@ -2305,14 +2305,15 @@ fn recording_export_matches_the_session_backend_and_profile() {
     use tui_test::profile::{Profile, Rgb};
 
     fn final_pixels(path: &std::path::Path) -> (u32, u32, Vec<u8>) {
-        let mut reader = png::Decoder::new(std::fs::File::open(path).unwrap())
-            .read_info()
-            .unwrap();
+        let mut reader =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).unwrap()))
+                .read_info()
+                .unwrap();
         let frames = reader
             .info()
             .animation_control
             .map_or(1, |info| info.num_frames);
-        let mut pixels = vec![0; reader.output_buffer_size()];
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
         let mut size = 0;
         for _ in 0..frames {
             size = reader.next_frame(&mut pixels).unwrap().buffer_size();

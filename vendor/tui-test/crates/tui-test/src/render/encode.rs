@@ -50,7 +50,7 @@ pub(crate) fn encode_png(
         let mut encoder = png::Encoder::new(&mut output, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+        encoder.set_filter(png::Filter::Adaptive);
         let mut writer = encoder.write_header()?;
         let image = renderer.render(frame)?;
         writer.write_image_data(image.as_raw())?;
@@ -278,7 +278,7 @@ fn encode_apng(
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_animated(frame_count, 0)?;
-    encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+    encoder.set_filter(png::Filter::Adaptive);
     let mut writer = encoder.write_header()?;
     for frame in apng_frames(frames) {
         let image = renderer.render(frame)?;
@@ -905,7 +905,7 @@ mod tests {
     fn decode_first_png_pixel(path: &Path, x: u32, y: u32) -> [u8; 4] {
         let decoder = png::Decoder::new(BufReader::new(File::open(path).unwrap()));
         let mut reader = decoder.read_info().unwrap();
-        let mut buffer = vec![0; reader.output_buffer_size()];
+        let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buffer).unwrap();
         let offset = ((y * info.width + x) * 4) as usize;
         buffer[offset..offset + 4].try_into().unwrap()

@@ -1047,7 +1047,7 @@ dependencies = [
  "jiff-core",
  "proc-macro2",
  "quote",
- "syn 3.0.7",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2209,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "tui-see"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ab_glyph",
  "base64 0.23.1",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "tui-see-pty"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2280,7 +2280,7 @@ dependencies = [
 
 [[package]]
 name = "tui-trial"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "libc",
